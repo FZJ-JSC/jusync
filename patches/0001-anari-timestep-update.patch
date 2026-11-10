@@ -1,0 +1,85 @@
+diff --git a/Rendering/ANARI/vtkAnariCompositePolyDataMapperNode.cxx b/Rendering/ANARI/vtkAnariCompositePolyDataMapperNode.cxx
+index 6fa3835..6efbd41 100644
+--- a/Rendering/ANARI/vtkAnariCompositePolyDataMapperNode.cxx
++++ b/Rendering/ANARI/vtkAnariCompositePolyDataMapperNode.cxx
+@@ -44,7 +44,7 @@ void vtkAnariCompositePolyDataMapperNode::Synchronize(bool prepass)
+     return;
+   }
+ 
+-  this->RenderTime = this->GetVtkActor()->GetMTime();
++  this->RenderTime = this->GetVtkActor()->GetRedrawMTime();
+   this->ClearSurfaces();
+ 
+   vtkActor* act = this->GetVtkActor();
+diff --git a/Rendering/ANARI/vtkAnariPolyDataMapperNode.cxx b/Rendering/ANARI/vtkAnariPolyDataMapperNode.cxx
+index a189573..6cb306d 100644
+--- a/Rendering/ANARI/vtkAnariPolyDataMapperNode.cxx
++++ b/Rendering/ANARI/vtkAnariPolyDataMapperNode.cxx
+@@ -3082,12 +3082,16 @@ void vtkAnariPolyDataMapperNode::Synchronize(bool prepass)
+ {
+   vtkAnariProfiling startProfiling("VTKAPDMN::Synchronize", vtkAnariProfiling::GREEN);
+ 
+-  if (!prepass || !ActorWasModified())
++  if (!prepass)
++  {
++    return;
++  }
++
++  if (!ActorWasModified())
+   {
+     return;
+   }
+ 
+-  this->RenderTime = this->GetVtkActor()->GetMTime();
+   this->ClearSurfaces();
+ 
+   auto* actor = GetVtkActor();
+@@ -3120,6 +3124,17 @@ void vtkAnariPolyDataMapperNode::Synchronize(bool prepass)
+     return;
+   }
+ 
++  // Time-step fix (VTK MR !13830): the actor can be modified while the poly
++  // data object is not (a re-read of the same dataset at a new time). Stamp the
++  // new render time so the ANARI device is triggered, but skip re-uploading
++  // geometry that did not change.
++  if (!ActorWasModified() || !(this->PolyDataMTime < poly->GetMTime()))
++  {
++    this->RenderTime = this->GetVtkActor()->GetRedrawMTime();
++    this->PolyDataMTime = poly->GetMTime();
++    return;
++  }
++
+   vtkProperty* property = actor->GetProperty();
+   std::string materialName = "matte";
+ 
+@@ -3130,6 +3145,7 @@ void vtkAnariPolyDataMapperNode::Synchronize(bool prepass)
+ 
+   this->AnariRenderPoly(
+     this->GetAnariActorNode(), poly, property->GetColor(), property->GetOpacity(), materialName);
++  this->MapperMTime = this->GetVtkActor()->GetMapper()->GetMTime();
+ }
+ 
+ //----------------------------------------------------------------------------
+@@ -3160,7 +3176,7 @@ vtkAnariActorNode* vtkAnariPolyDataMapperNode::GetAnariActorNode() const
+ //----------------------------------------------------------------------------
+ bool vtkAnariPolyDataMapperNode::ActorWasModified() const
+ {
+-  return this->RenderTime < this->GetVtkActor()->GetMTime();
++  return this->RenderTime < this->GetVtkActor()->GetRedrawMTime();
+ }
+ 
+ //----------------------------------------------------------------------------
+diff --git a/Rendering/ANARI/vtkAnariPolyDataMapperNode.h b/Rendering/ANARI/vtkAnariPolyDataMapperNode.h
+index d42e2a7..569a301 100644
+--- a/Rendering/ANARI/vtkAnariPolyDataMapperNode.h
++++ b/Rendering/ANARI/vtkAnariPolyDataMapperNode.h
+@@ -69,6 +69,9 @@ protected:
+   vtkAnariPolyDataMapperNodeInternals* Internal{ nullptr };
+   vtkAnariSceneGraph* RendererNode{ nullptr };
+ 
++  vtkMTimeType PolyDataMTime = 0;
++  vtkMTimeType MapperMTime = 0;
++
+ private:
+   vtkAnariPolyDataMapperNode(const vtkAnariPolyDataMapperNode&) = delete;
+   void operator=(const vtkAnariPolyDataMapperNode&) = delete;

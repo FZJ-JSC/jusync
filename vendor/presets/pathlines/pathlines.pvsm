@@ -1,0 +1,165 @@
+<?xml version="1.0"?>
+<ParaView>
+  <ServerManagerState version="6.1.0">
+    <Proxy group="sources" type="PVDReader" id="1001" servers="1">
+      <Property name="FileName" id="1001.FileName" number_of_elements="1">
+        <Element index="0" value="/opt/jusync/presets/pathlines/particles.pvd"/>
+      </Property>
+    </Proxy>
+    <Proxy group="representations" type="GeometryRepresentation" id="1002" servers="21">
+      <Property name="Input" id="1002.Input" number_of_elements="1">
+        <Proxy value="1001" output_port="0"/>
+      </Property>
+      <Property name="Visibility" id="1002.Visibility" number_of_elements="1">
+        <Element index="0" value="1"/>
+      </Property>
+      <Property name="Representation" id="1002.Representation" number_of_elements="1">
+        <Element index="0" value="Points"/>
+      </Property>
+      <Property name="PointSize" id="1002.PointSize" number_of_elements="1">
+        <Element index="0" value="3"/>
+      </Property>
+      <Property name="RenderPointsAsSpheres" id="1002.RenderPointsAsSpheres" number_of_elements="1">
+        <Element index="0" value="0"/>
+      </Property>
+      <Property name="DiffuseColor" id="1002.DiffuseColor" number_of_elements="3">
+        <Element index="0" value="0.9"/>
+        <Element index="1" value="0.9"/>
+        <Element index="2" value="0.9"/>
+      </Property>
+      <Property name="ColorArrayName" id="1002.ColorArrayName" number_of_elements="5">
+        <Element index="0" value=""/>
+        <Element index="1" value=""/>
+        <Element index="2" value=""/>
+        <Element index="3" value="0"/>
+        <Element index="4" value="attribute0"/>
+      </Property>
+      <Property name="MapScalars" id="1002.MapScalars" number_of_elements="1">
+        <Element index="0" value="1"/>
+      </Property>
+      <Property name="InterpolateScalarsBeforeMapping" id="1002.InterpolateScalarsBeforeMapping" number_of_elements="1">
+        <Element index="0" value="1"/>
+      </Property>
+      <Property name="LookupTable" id="1002.LookupTable" number_of_elements="1">
+        <Proxy value="1005"/>
+      </Property>
+    </Proxy>
+    <Proxy group="lookup_tables" type="PVLookupTable" id="1005" servers="21">
+      <Property name="RGBPoints" id="1005.RGBPoints" number_of_elements="12">
+        <Element index="0" value="0"/>
+        <Element index="1" value="0.231"/>
+        <Element index="2" value="0.298"/>
+        <Element index="3" value="0.753"/>
+        <Element index="4" value="0.5"/>
+        <Element index="5" value="0.865"/>
+        <Element index="6" value="0.865"/>
+        <Element index="7" value="0.865"/>
+        <Element index="8" value="1"/>
+        <Element index="9" value="0.706"/>
+        <Element index="10" value="0.016"/>
+        <Element index="11" value="0.149"/>
+      </Property>
+      <Property name="ScalarRangeInitialized" id="1005.ScalarRangeInitialized" number_of_elements="1">
+        <Element index="0" value="1"/>
+      </Property>
+      <Property name="IndexedLookup" id="1005.IndexedLookup" number_of_elements="1">
+        <Element index="0" value="0"/>
+      </Property>
+      <Property name="NanColor" id="1005.NanColor" number_of_elements="3">
+        <Element index="0" value="1"/>
+        <Element index="1" value="1"/>
+        <Element index="2" value="0"/>
+      </Property>
+      <Property name="NumberOfTableValues" id="1005.NumberOfTableValues" number_of_elements="1">
+        <Element index="0" value="256"/>
+      </Property>
+      <Property name="RescaleTransferFunctionToDataRangeOverTime" id="1005.RescaleTransferFunctionToDataRangeOverTime" number_of_elements="1">
+        <Element index="0" value="0"/>
+      </Property>
+    </Proxy>
+    <Proxy group="views" type="RenderView" id="1003" servers="21">
+      <Property name="EnableANARI" id="1003.EnableANARI" number_of_elements="1">
+        <Element index="0" value="1"/>
+        <Domain name="bool" id="1003.EnableANARI.bool"/>
+      </Property>
+      <Property name="ANARILibrary" id="1003.ANARILibrary" number_of_elements="1">
+        <Element index="0" value="usd"/>
+        <Domain name="list" id="1003.ANARILibrary.list">
+          <String text="usd"/>
+          <String text="visrtx"/>
+          <String text="helide"/>
+          <String text="environment"/>
+        </Domain>
+      </Property>
+      <Property name="EnableOSPRay" id="1003.EnableOSPRay" number_of_elements="1">
+        <Element index="0" value="0"/>
+      </Property>
+      <Property name="Representations" id="1003.Representations" number_of_elements="1">
+        <Proxy value="1002"/>
+      </Property>
+      <Property name="Background" id="1003.Background" number_of_elements="3">
+        <Element index="0" value="0.32"/>
+        <Element index="1" value="0.34"/>
+        <Element index="2" value="0.43"/>
+      </Property>
+      <Property name="CameraPosition" id="1003.CameraPosition" number_of_elements="3">
+        <Element index="0" value="41.1845"/>
+        <Element index="1" value="-47.8285"/>
+        <Element index="2" value="21.2577"/>
+      </Property>
+      <Property name="CameraFocalPoint" id="1003.CameraFocalPoint" number_of_elements="3">
+        <Element index="0" value="0"/>
+        <Element index="1" value="-0.00129761"/>
+        <Element index="2" value="0.00115053"/>
+      </Property>
+      <Property name="CameraViewUp" id="1003.CameraViewUp" number_of_elements="3">
+        <Element index="0" value="0"/>
+        <Element index="1" value="0"/>
+        <Element index="2" value="1"/>
+      </Property>
+      <Property name="CameraViewAngle" id="1003.CameraViewAngle" number_of_elements="1">
+        <Element index="0" value="30"/>
+      </Property>
+      <Property name="CameraParallelProjection" id="1003.CameraParallelProjection" number_of_elements="1">
+        <Element index="0" value="0"/>
+      </Property>
+      <Property name="CameraClippingRange" id="1003.CameraClippingRange" number_of_elements="2">
+        <Element index="0" value="20.8122"/>
+        <Element index="1" value="112.386"/>
+      </Property>
+      <Property name="ViewSize" id="1003.ViewSize" number_of_elements="2">
+        <Element index="0" value="1280"/>
+        <Element index="1" value="800"/>
+      </Property>
+    </Proxy>
+    <Proxy group="misc" type="ViewLayout" id="1004" servers="20">
+      <Property name="PreviewMode" id="1004.PreviewMode" number_of_elements="2">
+        <Element index="0" value="0"/>
+        <Element index="1" value="0"/>
+      </Property>
+      <Property name="SeparatorColor" id="1004.SeparatorColor" number_of_elements="3">
+        <Element index="0" value="0.937"/>
+        <Element index="1" value="0.922"/>
+        <Element index="2" value="0.906"/>
+      </Property>
+      <Property name="SeparatorWidth" id="1004.SeparatorWidth" number_of_elements="1">
+        <Element index="0" value="1"/>
+      </Property>
+      <Layout number_of_elements="1">
+        <Item direction="0" fraction="0.5" view="1003"/>
+      </Layout>
+    </Proxy>
+    <ProxyCollection name="sources">
+      <Item id="1001" name="particles.pvd"/>
+    </ProxyCollection>
+    <ProxyCollection name="representations">
+      <Item id="1002" name="GeometryRepresentation1"/>
+    </ProxyCollection>
+    <ProxyCollection name="views">
+      <Item id="1003" name="RenderView1"/>
+    </ProxyCollection>
+    <ProxyCollection name="layouts">
+      <Item id="1004" name="Layout #1"/>
+    </ProxyCollection>
+  </ServerManagerState>
+</ParaView>

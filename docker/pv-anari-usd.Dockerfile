@@ -1,135 +1,174 @@
-# pv-desktop runtime image with the JUSYNC-patched ANARI-USD device.
+# syntax=docker/dockerfile:1.7
 #
-# The runtime image (staticxg7/pv-anari-usd:6.0.6) ships a prebuilt
-# libanari_library_usd.so and no compiler, so the device is rebuilt here in a
-# builder stage that uses the *same* base image: identical glibc, libstdc++,
-# Python, /opt/usd (OpenUSD) and /usr/local (ANARI SDK), which keeps the ABI
-# compatible with the rest of the runtime.
+# LEGACY RECIPE - not used by default any more.
 #
-# Build context is the ANARI-USD source tree, e.g. from the jusync repo:
-#   docker compose build pv-desktop
-# or directly (both extra contexts are required - the launcher scripts and the
-# pathline example generator live in the jusync repo, not in ANARI-USD):
-#   docker build -f docker/pv-anari-usd.Dockerfile \
-#                --build-context scripts=./docker \
-#                --build-context presets=./examples/paraview-pathlines \
-#                -t staticxg7/pv-anari-usd:6.0.8 ../ANARI-USD
-ARG BASE_IMAGE=staticxg7/pv-anari-usd:6.0.6
-ARG DESKTOP_BASE=staticxg7/pv-anari-usd:6.0.7
+# This one inherits staticxg7/pv-anari-usd:6.0.9. The 6.2 image is built from
+# docker/Dockerfile.scratch instead (ubuntu:24.04, nothing inherited). Keep this
+# file only to rebuild the old inheritance chain via `build.ps1 -Inherit -Base`.
+#
+# Build context is this repo root:
+#   docker build -f docker/Dockerfile -t paraview_anari_usd:6.2 .
+#
+# Build args:
+#   BASE=staticxg7/pv-anari-usd:6.0.9   PV_VERSION=v6.2.0
+#   VTK_COMMIT=a970ec45...              APPLY_VTK_PATCH=1
+#   JOBS=8                              PV_USE_PYTHON=OFF
+#   KEEP_PV61=1                         PROBE_CONFIGURE_ONLY=0
+#   IMAGE_TAG=dev                       IMAGE_CREATED=unknown
 
-FROM ${BASE_IMAGE} AS device-build
+ARG BASE=staticxg7/pv-anari-usd:6.0.9
 
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      build-essential cmake ninja-build git pkg-config python3-dev \
-      libopenmpi-dev libzmq3-dev libssl-dev libtbb-dev cppzmq-dev \
+# ==== Stage 1: ParaView 6.2 install tree, against the pinned, patched VTK ===
+FROM ${BASE} AS pv-build
+
+ARG PV_VERSION=v6.2.0
+ARG VTK_COMMIT=a970ec452229b1a0953684c00ecd9fe612778b8a
+ARG APPLY_VTK_PATCH=1
+ARG JOBS=8
+ARG PV_USE_PYTHON=OFF
+# 1 = configure only, no compile (see docs/BUMPING-PARAVIEW.md).
+ARG PROBE_CONFIGURE_ONLY=0
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Qt6 and the X/GL headers VTK needs. qt6-5compat-dev and xsltproc are
+# required by configure, not optional extras.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake ninja-build git ca-certificates pkg-config \
+      qt6-base-dev qt6-base-dev-tools qt6-tools-dev qt6-tools-dev-tools \
+      libqt6svg6-dev qt6-5compat-dev \
+      libgl1-mesa-dev libglu1-mesa-dev libglx-dev libglew-dev \
+      libx11-dev libxext-dev libxrender-dev libxt-dev libxft-dev \
+      libxi-dev libxcursor-dev libxinerama-dev libxmu-dev libxpm-dev \
+      libsm-dev libice-dev libxkbcommon-dev \
+      libfreetype-dev libpng-dev libtiff-dev libjpeg-dev zlib1g-dev \
+      libexpat1-dev libxml2-dev \
+      xsltproc \
+      python3-dev \
  && rm -rf /var/lib/apt/lists/*
 
-COPY . /src
+COPY patches/ /patches/
 
-RUN cmake -S /src -B /build -G Ninja \
+# QtTesting must be populated even with testing off: CMake declares
+# Paraview::qttesting unconditionally when Qt is on. Fail loudly if the VTK
+# pin moves, so the patches cannot silently stop describing reality.
+RUN set -eux; \
+    git clone --depth 1 --branch "${PV_VERSION}" \
+        https://gitlab.kitware.com/paraview/paraview.git /src/paraview; \
+    git -C /src/paraview submodule update --init --depth 1 VTK; \
+    git -C /src/paraview submodule update --init --depth 1 \
+        ThirdParty/QtTesting/vtkqttesting; \
+    test -f /src/paraview/ThirdParty/QtTesting/vtkqttesting/CMakeLists.txt; \
+    pin="$(git -C /src/paraview/VTK rev-parse HEAD)"; \
+    echo "ParaView ${PV_VERSION} pins VTK ${pin}"; \
+    if [ "${APPLY_VTK_PATCH}" = "1" ]; then \
+        if [ "${pin}" != "${VTK_COMMIT}" ]; then \
+            echo "ERROR: VTK pin ${pin} != VTK_COMMIT ${VTK_COMMIT}." >&2; \
+            echo "       Refresh patches/ or rebuild with --build-arg APPLY_VTK_PATCH=0" >&2; \
+            exit 1; \
+        fi; \
+        for p in /patches/*.patch; do \
+            echo "applying ${p}"; \
+            git -C /src/paraview/VTK apply --verbose "${p}"; \
+        done; \
+    else \
+        echo "APPLY_VTK_PATCH=0: using VTK ${pin} unpatched"; \
+    fi
+
+# PARAVIEW_ENABLE_ANARI=ON is required: the module is declared EXCLUSIVE, so
+# VTK_MODULE_ENABLE_VTK_RenderingAnari=YES alone builds without ANARI.
+RUN cmake -S /src/paraview -B /build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
-      -DANARI_ROOT_DIR=/usr/local \
-      -DCMAKE_PREFIX_PATH="/opt/usd;/usr/local" \
-      -DUSD_DEVICE_BUILD_VERSION_EXPLICIT=1 \
- && cmake --build /build -j"$(nproc)" --target anari_library_usd
+      -DCMAKE_INSTALL_PREFIX=/opt/pv62 \
+      -DCMAKE_PREFIX_PATH=/usr/local \
+      -DPARAVIEW_USE_QT=ON \
+      -DPARAVIEW_USE_PYTHON="${PV_USE_PYTHON}" \
+      -DPARAVIEW_BUILD_EDITION=CANONICAL \
+      -DPARAVIEW_ENABLE_ANARI=ON \
+      -DPARAVIEW_ENABLE_WEB=OFF \
+      -DPARAVIEW_USE_MPI=OFF \
+      -DPARAVIEW_ENABLE_EXAMPLES=OFF \
+      -DPARAVIEW_BUILD_TESTING=OFF \
+      -DBUILD_TESTING=OFF \
+      -DVTK_USE_MPI=OFF \
+      -DVTK_BUILD_TESTING=OFF
 
-# LD_PRELOAD bridge that hands ParaView's animation time to the ANARI mapper
-# node (see docker/pvtime.cpp). Built here because the runtime image has no
-# compiler, against the same glibc as the runtime.
-COPY --from=scripts pvtime.cpp /pvtime/pvtime.cpp
-RUN g++ -O2 -shared -fPIC -o /build/libpvtime.so /pvtime/pvtime.cpp -ldl
+RUN if [ "${PROBE_CONFIGURE_ONLY}" = "1" ]; then \
+        echo "PROBE_CONFIGURE_ONLY=1: configured, skipping compile and install"; \
+    else \
+        cmake --build /build -j "${JOBS}"; \
+    fi
 
-FROM ${BASE_IMAGE}
+RUN if [ "${PROBE_CONFIGURE_ONLY}" = "1" ]; then \
+        mkdir -p /opt/pv62/lib; \
+    else \
+        cmake --install /build && rm -rf /build /src/paraview; \
+    fi
 
-# JUSYNC fix: UsdBridge::SetNoClipRefs() interpreted an empty-but-present
-# reference array as "delete every child". A transient empty commit (view or
-# pipeline re-registration) therefore pruned every prim under vtk_world and
-# freed their geometry caches via AtRemoveRef, leaving the published USD stage
-# with only the root layer, camera and lights - no geometry for the broker, and
-# hence nothing for the UE client to spawn.
-COPY --from=device-build /build/libanari_library_usd.so /usr/local/lib/libanari_library_usd.so
+# libpvtime: LD_PRELOAD bridge that answers the ANARI mapper node's
+# DATA_TIME_STEP lookup with ParaView's animation time.
+COPY docker/pvtime.cpp /src/pvtime.cpp
+RUN g++ -O2 -shared -fPIC -o /opt/pv62/lib/libpvtime.so /src/pvtime.cpp -ldl \
+ && test -f /opt/pv62/lib/libpvtime.so
 
-# ParaView-side half of the same fix: the ANARI mapper node reads
-# vtkDataObject::DATA_TIME_STEP() from the actor's property keys, which nothing
-# ever fills. libpvtime (LD_PRELOADed by start-paraview-anari.sh) answers that
-# read with vtkPVView::SetViewTime(), i.e. the time in ParaView's Time field.
-COPY --from=device-build /build/libpvtime.so /opt/pv61/lib/libpvtime.so
+# ==== Stage 2: runtime = 6.0.9 + /opt/pv62 =================================
+FROM ${BASE}
 
-# JUSYNC fix: a preset used to load its .pvsm state, and those states carry no
-# animation scene, so ParaView kept a single time value and the stream repeated
-# t=0 forever. jusync-preset now opens the dataset itself, the launcher derives
-# JUSYNC_ANIM_DT from that dataset's timesteps, and jusync-frame-index records
-# each frame's point hash so the device stamps the dataset's OWN time (exact
-# match even after skipped frames or scrubbing).
-COPY --from=scripts start-paraview-anari.sh /opt/pv61/start-paraview-anari.sh
-COPY --from=scripts jusync-preset /usr/local/bin/jusync-preset
-COPY --from=scripts jusync-anim-dt /usr/local/bin/jusync-anim-dt
-COPY --from=scripts jusync-frame-index /usr/local/bin/jusync-frame-index
-RUN chmod +x /opt/pv61/start-paraview-anari.sh /usr/local/bin/jusync-preset \
-      /usr/local/bin/jusync-anim-dt /usr/local/bin/jusync-frame-index \
- && if [ -d /opt/sender ]; then cp /opt/pv61/start-paraview-anari.sh /opt/sender/start-paraview-anari.sh; fi
+ARG KEEP_PV61=1
+ARG IMAGE_TAG=dev
+ARG IMAGE_CREATED=unknown
 
-# Small animated point cloud for the UE pathline tracker: 256 particles, 100
-# frames, dt = 0.05 (5 s loop), stable particle_id + attribute0 (see
-# examples/paraview-pathlines). Generated at build time from the repo
-# generator, so no binary data has to be committed; the script is installed
-# alongside make_presets.py so variants can be generated inside the image.
-COPY --from=presets make_particle_example.py /opt/jusync/make_particle_example.py
-RUN python3 /opt/jusync/make_particle_example.py \
-      --out /opt/jusync/presets/pathlines --name pathlines
+COPY --from=pv-build /opt/pv62 /opt/pv62
 
-# One-click desktop entry, same convention as the presets shipped by the base
-# image (which knows nothing about pathlines).
-RUN printf '%s\n' \
-      '[Desktop Entry]' \
-      'Type=Application' \
-      'Version=1.0' \
-      'Name=ParaView preset: pathlines' \
-      'Comment=Open the pathlines sample on the ANARI usd device' \
-      'Exec=/usr/local/bin/jusync-preset pathlines' \
-      'Icon=paraview' \
-      'Terminal=false' \
-      'Categories=Graphics;Science;' \
-      > /usr/share/applications/jusync-preset-pathlines.desktop \
- && chmod +x /usr/share/applications/jusync-preset-pathlines.desktop \
- && cp /usr/share/applications/jusync-preset-pathlines.desktop /root/Desktop/ \
- && chmod +x /root/Desktop/jusync-preset-pathlines.desktop
+# Repo-owned scripts; 6.0.9 shipped its copies inside /opt/pv61.
+COPY docker/anari-env.sh             /opt/pv62/anari-env.sh
+COPY docker/start-paraview-anari.sh  /opt/pv62/start-paraview-anari.sh
+COPY docker/desktop/start-paraview.sh /root/Desktop/start-paraview.sh
+COPY scripts/enable-anari-presets.sh /opt/pv62/enable-anari-presets.sh
+COPY scripts/patch-jusync-preset.sh  /opt/pv62/patch-jusync-preset.sh
+COPY scripts/patch-entrypoint-ports.sh /opt/pv62/patch-entrypoint-ports.sh
 
-# The base image's labels still say 6.0.6 / anim-player v12; this image builds
-# the device from source (module v15) and adds the pathline preset.
-LABEL org.opencontainers.image.title="pv-anari-usd:6.0.7" \
-      org.opencontainers.image.version="6.0.7" \
-      org.opencontainers.image.description="ParaView 6.1 + ANARI-USD RawGeo v3 device (anim-player v15, JUSYNC fixes) + VNC desktop with one-click presets (streamlines, large-cloud, fast-morph, mesh, pathlines)"
+# Retarget inherited scripts, drop opalx-fodo, then:
+#  - enable-anari-presets  gives every preset the ANARI trio (the dropped
+#    opalx-fodo was the only one that carried EnableANARI/ANARILibrary=usd)
+#  - patch-jusync-preset   loads the .pvsm, not the .pvd, so a preset switch
+#    keeps ANARI and the 5556 broker
+#  - patch-entrypoint-ports makes VNC/noVNC overridable; 5556 stays fixed
+#    inside because the device hard-codes it
+# CRLF is stripped first: a \r shebang makes the scripts fail to exec.
+RUN set -eux; \
+    for f in /opt/pv62/anari-env.sh /opt/pv62/start-paraview-anari.sh \
+             /root/Desktop/start-paraview.sh /opt/pv62/enable-anari-presets.sh \
+             /opt/pv62/patch-jusync-preset.sh \
+             /opt/pv62/patch-entrypoint-ports.sh; do \
+        sed -i 's/\r$//' "$f"; \
+    done; \
+    chmod +x /opt/pv62/anari-env.sh /opt/pv62/start-paraview-anari.sh \
+             /root/Desktop/start-paraview.sh /opt/pv62/enable-anari-presets.sh \
+             /opt/pv62/patch-jusync-preset.sh \
+             /opt/pv62/patch-entrypoint-ports.sh; \
+    for f in /usr/local/bin/paraview \
+             /usr/local/bin/pvserver \
+             /usr/local/bin/jusync-preset \
+             /usr/local/bin/jusync-xstartup \
+             /usr/local/bin/anari-env.sh \
+             /etc/profile.d/jusync-anari.sh \
+             /root/Desktop/jusync-paraview.desktop; do \
+        if [ -f "$f" ]; then sed -i 's|/opt/pv61|/opt/pv62|g' "$f"; fi; \
+    done; \
+    rm -rf /opt/jusync/presets/opalx-fodo; \
+    sh /opt/pv62/enable-anari-presets.sh /opt/jusync/presets; \
+    sh /opt/pv62/patch-jusync-preset.sh /usr/local/bin/jusync-preset; \
+    sh /opt/pv62/patch-entrypoint-ports.sh /usr/local/bin/entrypoint.sh; \
+    if [ "${KEEP_PV61}" = "0" ]; then rm -rf /opt/pv61; fi
 
-# 6.0.8: desktop layer on the published 6.0.7, so desktop edits do not rebuild
-# the ANARI device (the stages above become unreachable and are skipped).
-FROM ${DESKTOP_BASE}
+# PVDIR selects the tree; JUSYNC_PRESET replaces the dropped opalx-fodo.
+ENV PVDIR=/opt/pv62
+ENV JUSYNC_PRESET=fast-morph
 
-# Two commands on purpose: this is the exact pair used for the live desktop, and
-# splitting them keeps the resolved dependency set the same.
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-      tint2 picom feh imagemagick fonts-inter \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq librsvg2-bin \
- && rm -rf /var/lib/apt/lists/*
+LABEL org.opencontainers.image.title="paraview_anari_usd" \
+      org.opencontainers.image.version="${IMAGE_TAG}" \
+      org.opencontainers.image.created="${IMAGE_CREATED}" \
+      org.opencontainers.image.description="ParaView 6.2.0 (VTK 9.7.1 + MR !13830 ANARI time-step backport) on the ANARI-USD device, with the VNC desktop, all nine ANARI examples and the presets of pv-anari-usd:6.0.9 (opalx-fodo demo removed)"
 
-COPY --from=scripts desktop/jusync-xstartup /usr/local/bin/jusync-xstartup
-COPY --from=scripts desktop/tint2rc /root/.config/tint2/tint2rc
-COPY --from=scripts desktop/picom.conf /root/.config/picom.conf
-COPY --from=scripts desktop/fluxbox-init /root/.fluxbox/init
-COPY --from=scripts desktop/fluxbox-menu /root/.fluxbox/menu
-COPY --from=scripts desktop/jusync.png /usr/share/backgrounds/jusync.png
-COPY --from=scripts desktop/paraview.png /usr/share/icons/hicolor/64x64/apps/paraview.png
-COPY --from=scripts desktop/start-paraview.sh /root/Desktop/start-paraview.sh
-COPY --from=scripts desktop/start-paraview.desktop /root/Desktop/start-paraview.desktop
-COPY --from=scripts desktop/xterm.desktop /usr/share/applications/xterm.desktop
-
-RUN chmod +x /usr/local/bin/jusync-xstartup /root/Desktop/start-paraview.sh \
-      /root/Desktop/start-paraview.desktop \
- && ln -sf /root/Desktop/start-paraview.sh /usr/local/bin/start-paraview
-
-# ParaView must not autostart; the panel/desktop launcher is the only way in.
-ENV JUSYNC_AUTOSTART_PV=0
-
-LABEL org.opencontainers.image.title="pv-anari-usd:6.0.8" \
-      org.opencontainers.image.version="6.0.8" \
-      org.opencontainers.image.description="ParaView 6.1 + ANARI-USD RawGeo v3 device (anim-player v15, JUSYNC fixes) + beautified VNC desktop (JSC wallpaper, tint2 panel, picom, fluxbox) with one-click presets (streamlines, large-cloud, fast-morph, mesh, pathlines); ParaView starts from the launcher, not at boot"
+CMD ["sleep", "infinity"]

@@ -1,14 +1,77 @@
+# Run the image built by scripts/build.ps1 (see docker-compose.pull.yml to run a
+# published one instead).
+#
+#   docker compose up -d
+#   open http://localhost:6080/vnc.html       (password: jusync)
+#
+# Ports: every one of them can be changed without editing this file. Copy
+# .env.example to .env and edit it; the defaults below reproduce the numbers the
+# image has always used, so an existing setup keeps working unchanged.
+#
+#   NOVNC_PORT  noVNC web UI        (both the container side and the host side)
+#   DATA_PORT   host side of 5556   (the container side is fixed - see below)
+#   VNC_PORT    VNC inside the container (not published; noVNC proxies it)
+#   BIND_ADDR   host interface to bind (default 127.0.0.1)
+#
+# The image is built by scripts/build.ps1 (docker/Dockerfile.scratch), which owns
+# the tag scheme. Keeping build args out of this file means they cannot drift
+# from the Dockerfile's defaults.
 services:
+  # ParaView/ANARI desktop (VNC + noVNC). The JUSYNC broker runs *inside* this
+  # container: paraview binds 0.0.0.0:5556 and serves the UE middleware (a
+  # DEALER client), so 5556 must be published to the host or UE cannot reach it.
+  # It also sits on jusync-network so it can reach jusync-middleware:5556 by
+  # name when that test broker is used instead.
+  # Only noVNC is published for the desktop itself: Xtigervnc binds
+  # 127.0.0.1:5901 inside the container, so a host mapping for 5901 would be
+  # refused by Docker's proxy. noVNC (0.0.0.0) already proxies to it.
+  pv-desktop:
+    image: ${PV_IMAGE:-paraview_anari_usd:6.2}
+    container_name: pv-desktop
+    # Loopback by default: the desktop is unauthenticated on noble (no
+    # vncpasswd), so the binding is the access boundary. 5556 is the JUSYNC
+    # broker that the Unreal client on this host connects to; the device
+    # hard-codes it inside the container, so only the host side is a knob.
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${NOVNC_PORT:-6080}:${NOVNC_PORT:-6080}"
+      - "${BIND_ADDR:-127.0.0.1}:${DATA_PORT:-5556}:5556"
+    volumes:
+      # ./:/work is where generated USD and any data you drop here appear.
+      - ./:/work
+    environment:
+      - JUSYNC_VNC_PASSWORD=${JUSYNC_VNC_PASSWORD:-jusync}
+      # Keep the container side of the mapping in step with the host side.
+      - NOVNC_PORT=${NOVNC_PORT:-6080}
+      - VNC_PORT=${VNC_PORT:-5901}
+      # 0 starts a bare desktop: fluxbox, tint2, xterm, and nothing else. Set 1
+      # to open the saved preset on start (what the previous image did).
+      - JUSYNC_AUTOSTART_PV=${JUSYNC_AUTOSTART_PV:-0}
+      # Even with autostart on, do not relaunch a renderer that just died: the
+      # crash loop would hide the error it died with. The image defaults to 1,
+      # so compose pins the visible-crash behaviour the old image had.
+      - JUSYNC_PV_AUTORESTART=${JUSYNC_PV_AUTORESTART:-0}
+      # Do NOT set JUSYNC_VNC_RESOLUTION here: the entrypoint then also passes
+      # -geometry WxHxD to tigervncserver, which rejects the depth suffix.
+      # Leave it unset to inherit the image default (1600x900x24).
+    shm_size: "1g"
+    restart: unless-stopped
+    networks:
+      - jusync-network
+
+  # Standalone JUSYNC test broker, for exercising the middleware without UE.
+  # Opt-in and off by default:
+  #   docker compose --profile middleware up -d
+  # Its build context is this directory (Dockerfile, tests/), so it only exists
+  # in the jusync checkout. Host port 5556 clashes with pv-desktop's broker, so
+  # bring one up at a time or set MIDDLEWARE_PORT.
   jusync-middleware:
+    profiles: ["middleware"]
     build:
       context: .
       dockerfile: Dockerfile
     container_name: jusync-middleware
     ports:
-      # Host 5556 is now published by pv-desktop's broker mapping, so this test
-      # broker will fail to bind while the desktop is running. Bring the two up
-      # one at a time (or remap this port) when testing the middleware alone.
-      - "5556:5556"
+      - "${BIND_ADDR:-127.0.0.1}:${MIDDLEWARE_PORT:-5556}:5556"
     volumes:
       - ./tests/data:/workspace/tests/data:ro
       - ./tests/reports:/workspace/tests/reports
@@ -16,49 +79,6 @@ services:
       - WORKSPACE=/workspace
       - ZMQ_ROOT=/usr/local
       - OPENSSL_ROOT_DIR=/usr
-    networks:
-      - jusync-network
-
-  # ParaView/ANARI desktop (VNC + noVNC). The JUSYNC broker runs *inside* this
-  # container: the paraview process binds 0.0.0.0:5556 and serves the UE
-  # middleware (a DEALER client), so 5556 must be published to the host or UE
-  # cannot reach it. It also sits on jusync-network so it can reach
-  # jusync-middleware:5556 by name when that test broker is used instead.
-  # Only noVNC is published for the desktop itself: the image binds Xtigervnc to
-  # 127.0.0.1:5901 inside the container, so a host mapping for 5901 would be
-  # refused by Docker's proxy. noVNC (0.0.0.0:6080) already proxies to it.
-  pv-desktop:
-    # Built from the sibling ANARI-USD checkout (docker/pv-anari-usd.Dockerfile):
-    # same base image, with libanari_library_usd.so rebuilt from source so the
-    # JUSYNC device fixes are baked in instead of patched into a live container.
-    image: staticxg7/pv-anari-usd:6.0.8
-    build:
-      context: ../ANARI-USD
-      dockerfile: ../jusync/docker/pv-anari-usd.Dockerfile
-      additional_contexts:
-        # Launcher / preset / clock-probe scripts that live in this repo and
-        # must be baked into the image (the .pvsm presets never animated, see
-        # docker/jusync-preset).
-        scripts: ./docker
-        # Generator for the pathline example preset that the image bakes in
-        # as a fifth preset (see docker/pv-anari-usd.Dockerfile).
-        presets: ./examples/paraview-pathlines
-    container_name: pv-desktop
-    ports:
-      - "127.0.0.1:6080:6080" # open http://localhost:6080/vnc.html
-      - "127.0.0.1:5556:5556" # JUSYNC broker inside paraview (UE connects here)
-    volumes:
-      - ./:/work
-    environment:
-      - JUSYNC_VNC_PASSWORD=jusync
-      # Desktop only: do not autostart ParaView, and never respawn it. A crash
-      # loop otherwise respawns every ~15s and hides the real error.
-      - JUSYNC_AUTOSTART_PV=0
-      - JUSYNC_PV_AUTORESTART=0
-      # Do NOT set JUSYNC_VNC_RESOLUTION: the entrypoint then also passes
-      # -geometry WxHxD to tigervncserver, which rejects the depth suffix.
-      # Leave it unset to inherit the image default (1600x900x24).
-    restart: "no"
     networks:
       - jusync-network
 

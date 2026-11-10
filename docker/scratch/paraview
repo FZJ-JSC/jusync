@@ -1,0 +1,12 @@
+#!/bin/sh
+# /usr/local/bin/paraview - entry point for the packaged ParaView 6.2 tree.
+#
+# Hands over to start-paraview-anari.sh so that the shell command, the desktop
+# icon and the presets all run the same environment: ANARI_LIBRARY=usd, the
+# RawGeo time-sample defaults, and libpvtime preloaded.
+set -e
+
+PVDIR="${PVDIR:-/opt/pv62}"
+export PVDIR
+
+exec sh "${PVDIR}/start-paraview-anari.sh" "$@"
