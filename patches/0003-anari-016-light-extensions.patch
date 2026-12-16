@@ -1,0 +1,123 @@
+diff --git a/Rendering/ANARI/Testing/Cxx/TestAnariShadows.cxx b/Rendering/ANARI/Testing/Cxx/TestAnariShadows.cxx
+index 6da6b13..26a2882 100644
+--- a/Rendering/ANARI/Testing/Cxx/TestAnariShadows.cxx
++++ b/Rendering/ANARI/Testing/Cxx/TestAnariShadows.cxx
+@@ -4,7 +4,7 @@
+ /**
+  * This test verifies that soft shadows work with ANARI.
+  *
+- * This test requires the ANARI_KHR_AREA_LIGHTS ANARI extension. If this extension is not available
++ * This test requires the ANARI_KHR_LIGHT_QUAD ANARI extension. If this extension is not available
+  * (with helide backend for example), it behaves as a smoke test to make sure the VTK API does not
+  * crash. If the loaded backend supports the extension, it will perform an image comparison.
+  */
+@@ -101,7 +101,7 @@ int TestAnariShadows(int argc, char* argv[])
+   auto extensions = anariRendererNode->GetAnariDeviceExtensions();
+ 
+   bool testSuccess = true;
+-  if (extensions.ANARI_KHR_AREA_LIGHTS)
++  if (extensions.ANARI_KHR_LIGHT_QUAD)
+   {
+     int retVal = vtkRegressionTestImageThreshold(renWin, 0.05);
+ 
+diff --git a/Rendering/ANARI/vtkAnariLightNode.cxx b/Rendering/ANARI/vtkAnariLightNode.cxx
+index 15e9af9..d1e7c6c 100644
+--- a/Rendering/ANARI/vtkAnariLightNode.cxx
++++ b/Rendering/ANARI/vtkAnariLightNode.cxx
+@@ -24,6 +24,33 @@
+ 
+ using vec3 = anari::std_types::vec3;
+ 
++namespace
++{
++// ANARI 1.1 replaced the KHR_AREA_LIGHTS extension with
++// KHR_LIGHT_PRIMARY_VISIBILITY, and ANARI 0.16's ANARIExtensions struct no
++// longer has an ANARI_KHR_AREA_LIGHTS member at all - naming it is a compile
++// error, not a runtime miss. Ask for the new member and fall back to the old
++// one only if the headers do not have it.
++template <typename ExtensionsT>
++auto AnariSupportsLightVisibilityImpl(const ExtensionsT& extensions, int)
++  -> decltype(void(extensions.ANARI_KHR_LIGHT_PRIMARY_VISIBILITY), bool())
++{
++  return extensions.ANARI_KHR_LIGHT_PRIMARY_VISIBILITY != 0;
++}
++
++template <typename ExtensionsT>
++bool AnariSupportsLightVisibilityImpl(const ExtensionsT& extensions, long)
++{
++  return extensions.ANARI_KHR_AREA_LIGHTS != 0;
++}
++
++template <typename ExtensionsT>
++bool AnariSupportsLightVisibility(const ExtensionsT& extensions)
++{
++  return AnariSupportsLightVisibilityImpl(extensions, 0);
++}
++} // namespace
++
+ VTK_ABI_NAMESPACE_BEGIN
+ 
+ struct vtkAnariLightNodeInternals
+@@ -329,17 +356,11 @@ void vtkAnariLightNode::Synchronize(bool prepass)
+         // The overall amount of light emitted by the light in a direction in W/sr
+         anari::setParameter(anariDevice, anariLight, "intensity", lightIntensity);
+ 
+-        // The size of the point light
+-        if (anariExtensions.ANARI_KHR_AREA_LIGHTS)
+-        {
+-          float radius = static_cast<float>(vtkAnariLightNode::GetRadius(light));
+-          anari::setParameter(anariDevice, anariLight, "radius", radius);
+-        }
+-        else
+-        {
+-          this->Internals->RendererNode->WarningMacroOnce(
+-            this, " doesn't support KHR_AREA_LIGHTS::radius");
+-        }
++        // The size of the point light.
++        // `radius` is part of KHR_LIGHT_POINT in current ANARI, not a separate
++        // area-lights extension, so it needs no feature test here.
++        float radius = static_cast<float>(vtkAnariLightNode::GetRadius(light));
++        anari::setParameter(anariDevice, anariLight, "radius", radius);
+       }
+       else
+       {
+@@ -390,17 +411,10 @@ void vtkAnariLightNode::Synchronize(bool prepass)
+         static_cast<float>(vtkAnariLightNode::GetLightScale(light) * light->GetIntensity());
+       anari::setParameter(anariDevice, anariLight, "irradiance", irradiance);
+ 
+-      if (anariExtensions.ANARI_KHR_AREA_LIGHTS)
+-      {
+-        float radius = static_cast<float>(vtkAnariLightNode::GetRadius(light));
+-        // apparent size (angle in radians) of the light
+-        anari::setParameter(anariDevice, anariLight, "angularDiameter", radius);
+-      }
+-      else
+-      {
+-        this->Internals->RendererNode->WarningMacroOnce(
+-          this, " doesn't support KHR_AREA_LIGHTS::angularDiameter");
+-      }
++      // apparent size (angle in radians) of the light; part of
++      // KHR_LIGHT_DIRECTIONAL in current ANARI, so no separate feature test.
++      float radius = static_cast<float>(vtkAnariLightNode::GetRadius(light));
++      anari::setParameter(anariDevice, anariLight, "angularDiameter", radius);
+     }
+     else
+     {
+@@ -414,7 +428,7 @@ void vtkAnariLightNode::Synchronize(bool prepass)
+     // All light sources accept the following parameters
+     anari::setParameter(anariDevice, anariLight, "color", lightColor);
+ 
+-    if (anariExtensions.ANARI_KHR_AREA_LIGHTS)
++    if (AnariSupportsLightVisibility(anariExtensions))
+     {
+       bool isVisible = light->GetSwitch() ? true : false;
+       anari::setParameter(anariDevice, anariLight, "visible", isVisible);
+@@ -422,7 +436,7 @@ void vtkAnariLightNode::Synchronize(bool prepass)
+     else
+     {
+       this->Internals->RendererNode->WarningMacroOnce(
+-        this, " doesn't support KHR_AREA_LIGHTS::visible");
++        this, " doesn't support light visibility (KHR_LIGHT_PRIMARY_VISIBILITY::visible).");
+     }
+ 
+     anari::commitParameters(anariDevice, anariLight);

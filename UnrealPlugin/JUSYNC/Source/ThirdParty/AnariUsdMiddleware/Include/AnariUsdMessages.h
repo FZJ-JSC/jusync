@@ -1,10 +1,7 @@
 #pragma once
 
-// Compatibility wrapper.
-//
 // The canonical protocol definitions live in AnariUsdProtocol.h.
-// This header keeps the old anari_usd_middleware:: names working for existing
-// middleware code.
+
 
 #include "AnariUsdProtocol.h"
 
@@ -39,6 +36,10 @@ using anari_usd_protocol::ZmqFileNotification;
 using anari_usd_protocol::ZmqWorkerReady;
 using anari_usd_protocol::ZmqBrokerAck;
 using anari_usd_protocol::ZmqSceneUpdate;
+using anari_usd_protocol::ZmqAuthInit;
+using anari_usd_protocol::ZmqAuthChallenge;
+using anari_usd_protocol::ZmqAuthResponse;
+using anari_usd_protocol::ZmqAuthResult;
 
 namespace MessageUtils = anari_usd_protocol::MessageUtils;
 

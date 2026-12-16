@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ParaView (ANARI-USD)
+GenericName=Scientific visualization
+Comment=ParaView 6.1 rendering through the ANARI usd device
+Exec=/opt/pv62/start-paraview-anari.sh %F
+TryExec=/opt/pv62/start-paraview-anari.sh
+Icon=paraview
+Terminal=false
+Categories=Graphics;Science;DataVisualization;
+MimeType=application/x-paraview;
+StartupNotify=true

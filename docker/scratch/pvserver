@@ -1,0 +1,5 @@
+#!/bin/sh
+# /usr/local/bin/pvserver - the packaged ParaView 6.2 server binary.
+PVDIR="${PVDIR:-/opt/pv62}"
+export LD_LIBRARY_PATH="$PVDIR/lib:${LD_LIBRARY_PATH:-}"
+exec "$PVDIR/bin/pvserver" "$@"

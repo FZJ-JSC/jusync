@@ -5,7 +5,6 @@
 #include "LidarPointCloudShared.h"
 #include "JUSYNCTypes.generated.h"
 
-// Forward declarations
 class UProceduralMeshComponent;
 class URealtimeMeshComponent;
 
@@ -72,7 +71,6 @@ struct JUSYNC_API FJUSYNCMeshData
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC")
 	TArray<FColor> VertexColors;  // ADD THIS LINE
 
-	// Update validation and helper functions
 	bool HasVertexColors() const {
 		return VertexColors.Num() > 0;
 	}
@@ -98,7 +96,6 @@ struct JUSYNC_API FJUSYNCMeshData
 	bool HasUVs() const { return UVs.Num() > 0; }
 };
 
-// RealtimeMesh-specific vertex structure
 USTRUCT(BlueprintType)
 struct JUSYNC_API FJUSYNCRealtimeMeshVertex
 {
@@ -125,7 +122,6 @@ struct JUSYNC_API FJUSYNCRealtimeMeshVertex
 	}
 };
 
-// RealtimeMesh-optimized data structure
 USTRUCT(BlueprintType)
 struct JUSYNC_API FJUSYNCRealtimeMeshData
 {
@@ -153,12 +149,25 @@ struct JUSYNC_API FJUSYNCRealtimeMeshData
 			(Triangles.Num() % 3 == 0);
 	}
 
-	// Conversion methods
 	static FJUSYNCRealtimeMeshData FromStandardMesh(const FJUSYNCMeshData& StandardMesh);
 	FJUSYNCMeshData ToStandardMesh() const;
 };
 
-// Point cloud data for USD GeomPoints primitives
+USTRUCT(BlueprintType)
+struct JUSYNC_API FJUSYNCPointAttribute
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC")
+	FString Name;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC")
+	int32 Components = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC")
+	TArray<float> Values;
+};
+
 USTRUCT(BlueprintType)
 struct JUSYNC_API FJUSYNCPointCloudData
 {
@@ -189,14 +198,26 @@ struct JUSYNC_API FJUSYNCPointCloudData
 	int32 PointCount = 0;
 
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC")
+	double Time = -1.0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC")
 	bool bHasColors = false;
 
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC")
 	bool bHasNormals = false;
 
-	// Optional LiDAR-ready point buffer. When bHasLidarPoints is true, the
-	// spawner can move this array directly into ULidarPointCloud without
-	// rebuilding it from Positions/Colors/Widths.
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC")
+	TArray<FJUSYNCPointAttribute> Attributes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC")
+	bool bComplete = true;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC")
+	int32 FullPointCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC")
+	bool bFromRawGeo = false;
+
 	TArray64<FLidarPointCloudPoint> LidarPoints;
 	bool bHasLidarPoints = false;
 
@@ -220,6 +241,55 @@ struct JUSYNC_API FJUSYNCPointCloudData
 	bool HasWidths() const { return Widths.Num() > 0; }
 	bool HasLidarPoints() const { return bHasLidarPoints && LidarPoints.Num() > 0; }
 
+	const FJUSYNCPointAttribute* FindAttribute(const FString& Name) const
+	{
+		return Attributes.FindByPredicate(
+			[&Name](const FJUSYNCPointAttribute& Attribute)
+			{
+				return Attribute.Name.Equals(Name, ESearchCase::CaseSensitive);
+			});
+	}
+
+	bool GetAttributeScalar(int32 Index, const FString& Name, int32 Component, float& Out) const
+	{
+		if (Index < 0)
+		{
+			return false;
+		}
+		const FJUSYNCPointAttribute* Attribute = FindAttribute(Name);
+		if (!Attribute || Component < 0 || Component >= Attribute->Components)
+		{
+			return false;
+		}
+		const int64 ValueIndex =
+			static_cast<int64>(Index) * Attribute->Components + Component;
+		if (!Attribute->Values.IsValidIndex(static_cast<int32>(ValueIndex)))
+		{
+			return false;
+		}
+		Out = Attribute->Values[static_cast<int32>(ValueIndex)];
+		return true;
+	}
+
+	FVector GetPosition(int32 Index) const
+	{
+		if (bHasLidarPoints && Index >= 0 && Index < LidarPoints.Num())
+		{
+			const FVector3f& Location = LidarPoints[Index].Location;
+			return FVector(Location.X, Location.Y, Location.Z);
+		}
+		if (Positions.IsValidIndex(Index))
+		{
+			return Positions[Index];
+		}
+		return FVector::ZeroVector;
+	}
+
+	float GetWidth(int32 Index) const
+	{
+		return Widths.IsValidIndex(Index) ? Widths[Index] : 1.0f;
+	}
+
 	int32 GetPointCount() const { return PointCount; }
 };
 
@@ -234,6 +304,7 @@ struct JUSYNC_API FJUSYNCCompactMeshData
 	TArray<int32> Triangles;
 	uint64 LUTVersion = 0;
 	bool bHasBakedColors = false;
+	bool bTransient = false;
 
 	FJUSYNCCompactMeshData() = default;
 
@@ -247,6 +318,16 @@ struct JUSYNC_API FJUSYNCCompactMeshData
 
 	int32 GetVertexCount() const { return Points.Num(); }
 	int32 GetTriangleCount() const { return Triangles.Num() / 3; }
+
+	FBox GetLocalBounds() const
+	{
+		FBox Box(ForceInit);
+		for (const FVector3f& P : Points)
+		{
+			Box += FVector(P.X, P.Y, P.Z);
+		}
+		return Box;
+	}
 	bool HasNormals() const { return Normals.Num() == Points.Num() && Normals.Num() > 0; }
 	bool HasUVs() const { return UVs.Num() == Points.Num() && UVs.Num() > 0; }
 	bool HasVertexColors() const { return VertexColors.Num() == Points.Num() && VertexColors.Num() > 0; }
@@ -320,7 +401,7 @@ struct JUSYNC_API FJUSYNCWorkerStatus
 	FString GpuInfo;
 
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Worker")
-	int64 LastHeartbeat;  // Unix timestamp
+	int64 LastHeartbeat;
 
 	FJUSYNCWorkerStatus()
 	{
@@ -368,7 +449,6 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FJUSYNCWorkerStatusReceived, const T
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FJUSYNCWorkerCountReceived, int32, WorkerCount);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FJUSYNCPointCloudReceived, const TArray<FJUSYNCPointCloudData>&, PointCloudData);
 
-// Live update notification from broker (NOTIFY_FILE_UPDATE=300, NOTIFY_COMMIT_COMPLETE=301, V2=302)
 UENUM(BlueprintType)
 enum class EJUSYNCNotificationType : uint8
 {
@@ -397,21 +477,20 @@ struct JUSYNC_API FJUSYNCNotification
     UPROPERTY(BlueprintReadOnly, Category = "JUSYNC")
     int64 Timestamp;
 
-    // V2 fields: hash tracking for diff streaming (int64 for UHT BlueprintType compat)
     UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Hash")
-    int64 HashLo;           // hash128[0] of new data
+    int64 HashLo;  // hash128[0] of new data
 
     UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Hash")
-    int64 HashHi;           // hash128[1] of new data
+    int64 HashHi;  // hash128[1] of new data
 
     UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Hash")
-    int64 HashPrevLo;       // hashPrev128[0] of old data (0 if first time)
+    int64 HashPrevLo;  // hashPrev128[0] of old data (0 if first time)
 
     UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Hash")
-    int64 HashPrevHi;       // hashPrev128[1] of old data (0 if first time)
+    int64 HashPrevHi;  // hashPrev128[1] of old data (0 if first time)
 
     UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Hash")
-    bool bHasOldData;       // true if HashPrev128 is valid
+    bool bHasOldData;  // true if HashPrev128 is valid
 
     FJUSYNCNotification()
         : Type(EJUSYNCNotificationType::FileUpdate), SourceRank(-1), FileSize(0), Timestamp(0),
@@ -420,7 +499,6 @@ struct JUSYNC_API FJUSYNCNotification
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FJUSYNCNotificationReceived, const FJUSYNCNotification&, Notification);
 
-// Typed scene / property update protocol events (NOTIFY_SCENE_UPDATE=303, NOTIFY_PROPERTY_UPDATE=304)
 UENUM(BlueprintType)
 enum class EJUSYNCSceneChangeType : uint8
 {
@@ -456,7 +534,7 @@ struct JUSYNC_API FJUSYNCSceneUpdate
     GENERATED_BODY()
 
     UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|SceneUpdate")
-    int32 MessageType; // 303 = scene update, 304 = property update
+    int32 MessageType;  // 303 = scene update, 304 = property update
 
     UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|SceneUpdate")
     int32 SourceRank;
@@ -527,49 +605,38 @@ struct JUSYNC_API FJUSYNCProtocolDiagnostics
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FJUSYNCProtocolDiagnosticsReceived, const FJUSYNCProtocolDiagnostics&, Diagnostics);
 
-// ========== BENCHMARKING STRUCTURES ==========
-
-/**
- * Benchmark result for a single operation
- */
 USTRUCT(BlueprintType)
 struct JUSYNC_API FJUSYNCBenchmarkResult
 {
 	GENERATED_BODY()
 
-	// Test identification
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	FString TestName;
 
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	FDateTime Timestamp;
 
-	// Timing metrics (ms)
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	float TotalTimeMs;
 
-	// Complexity metrics
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	int32 TriangleCount;
 
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	int32 VertexCount;
 
-	// Memory metrics (bytes)
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	int64 RAMBeforeBytes;
 
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	int64 RAMAfterBytes;
 
-	// Performance metrics
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	float FPS;
 
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	float FrameTimeMs;
 
-	// Additional metrics
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	int32 ActorCount;
 
@@ -579,15 +646,12 @@ struct JUSYNC_API FJUSYNCBenchmarkResult
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	float SuccessRate;
 
-	// Splitting metrics (for large meshes that exceed RMC limits)
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	int32 SplitMeshCount;
 
-	// CPU Usage metrics (percentage)
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	float CPUUsagePercent;
 
-	// GPU/VRAM metrics (bytes)
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	int64 VRAMBeforeBytes;
 
@@ -597,22 +661,18 @@ struct JUSYNC_API FJUSYNCBenchmarkResult
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	int64 VRAMPeakBytes;
 
-	// Detailed RAM metrics
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	int64 RAMPeakBytes;
 
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	int64 RAMDuringBytes;
 
-	// Thread metrics
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	int32 ActiveThreadCount;
 
-	// GPU utilization (percentage)
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	float GPUUsagePercent;
 
-	// Hitch detection metrics (frame time spikes)
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	int32 HitchCount;
 
@@ -621,6 +681,108 @@ struct JUSYNC_API FJUSYNCBenchmarkResult
 
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
 	float MaxHitchDurationMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float InteractWindowMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float FirstFrameMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float FullSceneMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float FrameTimeMaxMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	bool bFPSMeasured;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int64 BytesReceived;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int64 ChunkCount;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int64 FilesRequested;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int64 FilesCompleted;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float DownloadTotalMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int32 ClusterWorkerCount;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int64 ClusterCommitCount;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int64 ClusterRawBytes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int64 ClusterWireBytes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int64 ClusterServingBytes;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int64 ClusterServingChunks;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float ClusterSerializeMsTotal;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float ClusterStoreMsTotal;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	FString ClusterReport;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float ConnectTimeMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float FileListTimeMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float DownloadTimeMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float ParseTimeMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float MeshSpawnTimeMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float PointCloudSpawnTimeMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float MaterialTimeMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float TeardownTimeMs;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	float NetworkThroughput_MBps;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int32 FilesDownloaded;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int64 TotalBytesDownloaded;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int32 MeshCount;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int32 PointCloudCount;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int32 PointCloudPointsSpawned;
+
+	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Benchmark")
+	int32 MaterialsCreated;
 
 	FJUSYNCBenchmarkResult()
 	{
@@ -648,57 +810,85 @@ struct JUSYNC_API FJUSYNCBenchmarkResult
 		HitchCount = 0;
 		AvgHitchDurationMs = 0.0f;
 		MaxHitchDurationMs = 0.0f;
+		InteractWindowMs = 0.0f;
+		FirstFrameMs = 0.0f;
+		FullSceneMs = 0.0f;
+		FrameTimeMaxMs = 0.0f;
+		bFPSMeasured = false;
+		BytesReceived = 0;
+		ChunkCount = 0;
+		FilesRequested = 0;
+		FilesCompleted = 0;
+		DownloadTotalMs = 0.0f;
+		ClusterWorkerCount = 0;
+		ClusterCommitCount = 0;
+		ClusterRawBytes = 0;
+		ClusterWireBytes = 0;
+		ClusterServingBytes = 0;
+		ClusterServingChunks = 0;
+		ClusterSerializeMsTotal = 0.0f;
+		ClusterStoreMsTotal = 0.0f;
+		ClusterReport = TEXT("");
+		ConnectTimeMs = 0.0f;
+		FileListTimeMs = 0.0f;
+		DownloadTimeMs = 0.0f;
+		ParseTimeMs = 0.0f;
+		MeshSpawnTimeMs = 0.0f;
+		PointCloudSpawnTimeMs = 0.0f;
+		MaterialTimeMs = 0.0f;
+		TeardownTimeMs = 0.0f;
+		NetworkThroughput_MBps = 0.0f;
+		FilesDownloaded = 0;
+		TotalBytesDownloaded = 0;
+		MeshCount = 0;
+		PointCloudCount = 0;
+		PointCloudPointsSpawned = 0;
+		MaterialsCreated = 0;
 	}
 };
 
-/**
- * Benchmark configuration
- */
 USTRUCT(BlueprintType)
 struct JUSYNC_API FJUSYNCBenchmarkConfig
 {
 	GENERATED_BODY()
 
-	// Enable/disable benchmarking
 	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Benchmark")
 	bool bEnableBenchmarking = false;
 
-	// Output directory for benchmark files
 	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Benchmark")
 	FString OutputDirectory;
 
-	// Append timestamp to filename
 	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Benchmark")
 	bool bAppendTimestamp = true;
 
-	// Output format (0 = CSV, 1 = JSON, 2 = Both)
 	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Benchmark")
 	int32 OutputFormat = 0;
+
+	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Benchmark")
+	float InteractiveWindowSeconds = 5.0f;
+
+	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Benchmark")
+	bool bColdStart = false;
 
 	FJUSYNCBenchmarkConfig()
 	{
 		bEnableBenchmarking = false;
 		OutputDirectory = TEXT("");
 		bAppendTimestamp = true;
-		OutputFormat = 0; // Default to CSV for backward compatibility
+		OutputFormat = 0;
+		InteractiveWindowSeconds = 5.0f;
+		bColdStart = false;
 	}
 };
 
-// ========== PERFORMANCE METRICS STRUCTURES ==========
-
-/**
- * Comprehensive performance metrics for real-time monitoring
- */
 USTRUCT(BlueprintType)
 struct JUSYNC_API FJUSYNCMetricsData
 {
 	GENERATED_BODY()
 
-	// Timestamp
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics")
 	FDateTime Timestamp;
 
-	// ===== MEMORY USAGE METRICS =====
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Memory")
 	float SystemRAM_Used_GB;
 
@@ -723,7 +913,6 @@ struct JUSYNC_API FJUSYNCMetricsData
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Memory")
 	float AvailableRAM_GB;
 
-	// ===== MESH SPLITTING METRICS =====
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Splitting")
 	int32 TotalMeshesProcessed;
 
@@ -745,7 +934,6 @@ struct JUSYNC_API FJUSYNCMetricsData
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Splitting")
 	float AverageChunksPerSplit;
 
-	// ===== PERFORMANCE TIMING METRICS =====
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Performance")
 	float FrameTime_ms;
 
@@ -770,7 +958,6 @@ struct JUSYNC_API FJUSYNCMetricsData
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Performance")
 	float IdleTime_ms;
 
-	// ===== COMPONENT METRICS =====
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Components")
 	int32 TotalRMCComponents;
 
@@ -792,7 +979,6 @@ struct JUSYNC_API FJUSYNCMetricsData
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Components")
 	int32 VerticesRendered_Millions;
 
-	// ===== STREAMING METRICS =====
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Streaming")
 	float StreamingBandwidth_MBps;
 
@@ -814,7 +1000,6 @@ struct JUSYNC_API FJUSYNCMetricsData
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Streaming")
 	FString MemoryPressure;
 
-	// ===== QUALITY METRICS =====
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Quality")
 	int32 CurrentLODLevel;
 
@@ -839,7 +1024,6 @@ struct JUSYNC_API FJUSYNCMetricsData
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Quality")
 	float VisualFidelity_Percent;
 
-	// ===== ERROR METRICS =====
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Errors")
 	int32 TotalErrors;
 
@@ -861,7 +1045,6 @@ struct JUSYNC_API FJUSYNCMetricsData
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Errors")
 	FString WarningLevel;
 
-	// ===== HARDWARE METRICS =====
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Hardware")
 	float CPUUsage_Percent;
 
@@ -886,12 +1069,10 @@ struct JUSYNC_API FJUSYNCMetricsData
 	UPROPERTY(BlueprintReadOnly, Category = "JUSYNC|Metrics|Hardware")
 	float GPUTemperature_C;
 
-	// Constructor
 	FJUSYNCMetricsData()
 	{
 		Timestamp = FDateTime::Now();
 
-		// Initialize all metrics to zero/default values
 		SystemRAM_Used_GB = 0.0f;
 		SystemRAM_Total_GB = 0.0f;
 		VRAM_Used_GB = 0.0f;
@@ -961,37 +1142,28 @@ struct JUSYNC_API FJUSYNCMetricsData
 		GPUTemperature_C = 0.0f;
 	}
 
-	// Helper methods
 	FString ToFormattedString() const;
 	FString ToCSV() const;
 	FString ToJSON() const;
 };
 
-/**
- * Metrics configuration
- */
 USTRUCT(BlueprintType)
 struct JUSYNC_API FJUSYNCMetricsConfig
 {
 	GENERATED_BODY()
 
-	// Enable/disable metrics collection
 	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Metrics")
 	bool bEnableMetrics = true;
 
-	// Collection frequency (seconds)
 	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Metrics")
 	float CollectionInterval_Seconds = 1.0f;
 
-	// Maximum history size
 	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Metrics")
-	int32 MaxHistorySize = 3600; // 1 hour at 1-second intervals
+	int32 MaxHistorySize = 3600;  // 1 hour at 1-second intervals
 
-	// Enable real-time display
 	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Metrics")
 	bool bEnableDisplay = true;
 
-	// Export settings
 	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Metrics")
 	bool bAutoExport = false;
 
@@ -1001,7 +1173,6 @@ struct JUSYNC_API FJUSYNCMetricsConfig
 	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Metrics")
 	float ExportInterval_Seconds = 60.0f;
 
-	// Which metrics to collect
 	UPROPERTY(BlueprintReadWrite, Category = "JUSYNC|Metrics")
 	bool bCollectMemoryMetrics = true;
 
@@ -1047,5 +1218,4 @@ struct JUSYNC_API FJUSYNCMetricsConfig
 	}
 };
 
-// Metrics collection delegate
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FJUSYNCMetricsUpdated, const FJUSYNCMetricsData&, MetricsData);

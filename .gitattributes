@@ -1,0 +1,35 @@
+# Keep the files that end up inside the container LF-only. The checkout here
+# uses core.autocrlf=true, and CRLF would break the Dockerfile's line
+# continuations and the shell entry points baked into the image.
+.gitattributes          text eol=lf
+docker-compose*.yml     text eol=lf
+examples/paraview-pathlines/* text eol=lf
+*.sh                    text eol=lf
+
+# The whole container build context, not just docker/*: the scratch recipe also
+# copies docker/scratch/ (several extension-less shell scripts - jusync-preset,
+# jusync-xstartup, paraview, pvserver - that `*.sh` does not match), patches/ and
+# vendor/. Without eol=lf a fresh clone hands Docker a CRLF shebang and the
+# script dies with "not found".
+docker/**               text eol=lf
+patches/**              text eol=lf
+.env.example            text eol=lf
+
+# Vendored sources: normalise what is compiled or executed, leave bulk data
+# (the 100 pathline .vtp files) to autocrlf so a checkout does not rewrite them.
+vendor/**/*.py          text eol=lf
+vendor/**/*.c           text eol=lf
+vendor/**/*.h           text eol=lf
+vendor/**/*.cpp         text eol=lf
+vendor/**/*.txt         text eol=lf
+vendor/**/*.pvsm        text eol=lf
+vendor/**/*.pvd         text eol=lf
+vendor/**/*.env         text eol=lf
+vendor/**/*.meta        text eol=lf
+vendor/**/CMakeLists.txt text eol=lf
+
+# eol=lf implies text, so binaries in the context must opt out explicitly or
+# git would rewrite 0x0D 0x0A inside them.
+*.png                   binary
+*.jpg                   binary
+*.ico                   binary

@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "JUSYNCTypes.h"
 #include "JUSYNCStreamBuilder.h"
+#include "JUSYNCFileView.h"
 
 class UJUSYNCSubsystem;
 
@@ -14,6 +15,7 @@ struct FJUSYNCParsedFileResult
     uint64 Generation = 0;
     uint64 HashLo = 0;
     uint64 HashHi = 0;
+    uint64 SampleId = 0;
     int64 Size = 0;
     bool bParsed = false;
     uint64 LUTVersion = 0;
@@ -35,10 +37,6 @@ public:
     static void BakeLUTIntoCompactMesh(FJUSYNCCompactMeshData& Mesh, const TArray<FColor>& LUT);
     static void BakeLUTIntoCompactMeshes(TArray<FJUSYNCCompactMeshRef>& Meshes, const TArray<FColor>& LUT);
 
-    /**
-     * Bakes LUT colors into compact meshes using copy-on-write semantics so shared
-     * cached payloads are not mutated in place.
-     */
     static void EnsureCompactMeshesBaked(TArray<FJUSYNCCompactMeshRef>& Meshes, const TArray<FColor>& LUT, uint64 LUTVersion);
     static void EnsureCompactMeshBaked(FJUSYNCCompactMeshRef& Mesh, const TArray<FColor>& LUT, uint64 LUTVersion);
 
@@ -48,14 +46,13 @@ public:
     static bool ParseBufferCompact(UJUSYNCSubsystem* Subsystem, const TArray<uint8>& Buffer, const FString& Filename,
         TArray<FJUSYNCCompactMeshRef>& OutMeshes, TArray<FJUSYNCPointCloudRef>& OutPointClouds);
 
-    /**
-     * Task-graph parse path. The USD layout query is still serialized inside the
-     * subsystem (tinyusdz constraint), but buffer ownership, LUT baking, and the
-     * game-thread hand-off are scheduled through TaskGraph.
-     */
+    /** Parses caller-owned bytes in place (no intermediate TArray copy). */
+    static bool ParseBufferCompactMemory(UJUSYNCSubsystem* Subsystem, const uint8* Data, int64 Size, const FString& Filename,
+        TArray<FJUSYNCCompactMeshRef>& OutMeshes, TArray<FJUSYNCPointCloudRef>& OutPointClouds);
+
     static void ParseAsync(
         UJUSYNCSubsystem* Subsystem,
-        TArray<uint8>&& Buffer,
+        FJUSYNCFileView&& View,
         FString Filename,
         TArray<FColor> LUT,
         uint64 LUTVersion,
@@ -65,6 +62,7 @@ public:
         uint64 Generation,
         uint64 HashLo,
         uint64 HashHi,
+        uint64 SampleId,
         int64 Size,
         TFunction<void(FJUSYNCParsedFileResult&&)>&& OnGameThread);
 };

@@ -1,0 +1,33 @@
+# Run a published build without the source tree: no build section at all.
+#
+#   docker compose -f docker-compose.pull.yml up -d
+#   open http://localhost:6080/vnc.html       (password: jusync)
+#
+# Ports come from .env exactly as in docker-compose.yml (see .env.example):
+# NOVNC_PORT, DATA_PORT, VNC_PORT, BIND_ADDR.
+#
+# Pin the immutable date tag, not :6.2, when you need to reproduce a result.
+services:
+  pv-desktop:
+    image: ${PV_IMAGE:-staticxg7/paraview_anari_usd:6.2-2026-11-10}
+    container_name: pv-desktop
+    pull_policy: always
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${NOVNC_PORT:-6080}:${NOVNC_PORT:-6080}"
+      - "${BIND_ADDR:-127.0.0.1}:${DATA_PORT:-5556}:5556"
+    volumes:
+      - ./:/work
+    environment:
+      - JUSYNC_VNC_PASSWORD=${JUSYNC_VNC_PASSWORD:-jusync}
+      - NOVNC_PORT=${NOVNC_PORT:-6080}
+      - VNC_PORT=${VNC_PORT:-5901}
+      - JUSYNC_AUTOSTART_PV=${JUSYNC_AUTOSTART_PV:-0}
+      - JUSYNC_PV_AUTORESTART=${JUSYNC_PV_AUTORESTART:-0}
+    shm_size: "1g"
+    restart: unless-stopped
+    networks:
+      - jusync-network
+
+networks:
+  jusync-network:
+    driver: bridge
