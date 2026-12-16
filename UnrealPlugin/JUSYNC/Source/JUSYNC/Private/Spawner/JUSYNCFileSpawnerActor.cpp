@@ -589,7 +589,7 @@ AJUSYNCFileSpawnerActor::AJUSYNCFileSpawnerActor()
     MeshMaxBlendMs = 2000;
     CloudSteps = 4;  // 0 = legacy instant swap
     CloudBlendMs = 0;
-    CloudMaxBlendMs = 200;
+    CloudMaxBlendMs = 1000;
     bCloudFixedSize = false;
     CloudScreenSizePct = 2.7f;
 
@@ -1069,7 +1069,14 @@ void AJUSYNCFileSpawnerActor::BeginPlay()
         UE_LOG(LogTemp, Display, TEXT("[Spawner] CollapseVariants migrated to 0 (one actor per logical element; all subsets kept)"));
     }
 
-    CloudMaxBlendMs = FMath::Clamp(CloudMaxBlendMs, 8, 200);
+    // Blend windows must be able to span the streamed sample gap (0.5-1 s on
+    // WAN links); the old 200 ms cap made every update settle-bounce instead
+    // of morphing continuously. Migrate actors saved with the old default.
+    if (CloudMaxBlendMs == 200)
+    {
+        CloudMaxBlendMs = 1000;
+    }
+    CloudMaxBlendMs = FMath::Clamp(CloudMaxBlendMs, 8, 2000);
 
     ApplyMorphSettings();
 
