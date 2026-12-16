@@ -101,6 +101,16 @@ export JUSYNC_RAWGEO JUSYNC_RAWGEO_IDLE_FRAMES JUSYNC_RAWGEO_CURVES \
        JUSYNC_ANIM_MAXSAMPLES
 
 # ---------------------------------------------------------------------------
+# Optional broker status popup
+# ---------------------------------------------------------------------------
+# With this set, the ANARI-USD broker writes a JSON snapshot once per second
+# and pops an xterm dashboard (jusync-broker-watch) as soon as it initializes,
+# i.e. the first render on the usd device. Disable the popup with
+# ANARI_USD_STATUS_POPUP=0, or everything by unsetting ANARI_USD_STATUS_FILE.
+ANARI_USD_STATUS_FILE=${ANARI_USD_STATUS_FILE:-/tmp/anari-usd-broker.json}
+export ANARI_USD_STATUS_FILE
+
+# ---------------------------------------------------------------------------
 # Executed directly: print what a renderer would see (diagnostics).
 # ---------------------------------------------------------------------------
 if [ "${0##*/}" = "anari-env.sh" ]; then

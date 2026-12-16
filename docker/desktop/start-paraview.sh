@@ -7,4 +7,4 @@
 set -eu
 export DISPLAY="${DISPLAY:-:1}"
 
-exec /opt/pv61/start-paraview-anari.sh "$@"
+exec /opt/pv62/start-paraview-anari.sh "$@"

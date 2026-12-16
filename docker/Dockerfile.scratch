@@ -11,7 +11,7 @@
 # Pins (all overridable with --build-arg):
 #   USD_COMMIT      363a7c8d  OpenUSD v25.11
 #   ANARI_COMMIT    7534bd26  ANARI-SDK v0.16.0
-#   ANARI_USD_COMMIT a073c9f  staticx-g7/ANARI-USD feat/rawgeo-v3-curves
+#   ANARI_USD_COMMIT 8536651  staticx-g7/ANARI-USD feat/zmq-password-auth
 #   PV_VERSION      v6.2.0    ParaView (VTK pin guarded against the patches below)
 
 ARG UBUNTU=ubuntu:24.04
@@ -144,8 +144,8 @@ FROM anari-build AS device-build
 COPY --from=usd-build /opt/usd /opt/usd
 
 ARG ANARI_USD_REPO=https://github.com/staticx-g7/ANARI-USD.git
-ARG ANARI_USD_BRANCH=feat/rawgeo-v3-curves
-ARG ANARI_USD_COMMIT=a073c9f99858420f50e49685bad782d6c99582f1
+ARG ANARI_USD_BRANCH=feat/zmq-password-auth
+ARG ANARI_USD_COMMIT=853665145024246c136214be9a57aaf0a98518eb
 ARG JOBS=8
 
 RUN set -eux; \
@@ -285,6 +285,8 @@ COPY --from=anari-build   /usr/local/include /usr/local/include
 COPY --from=device-build  /usr/local/lib/libanari_library_usd.so /usr/local/lib/
 COPY --from=device-build  /usr/local/lib/libUsdBridge_Volume.so  /usr/local/lib/
 COPY --from=examples-build /usr/local/bin   /usr/local/bin
+# Optional broker status dashboard, installed by the ANARI-USD device build.
+COPY --from=device-build  /usr/local/bin/jusync-broker-watch /usr/local/bin/
 COPY --from=pv-build      /opt/pv62         /opt/pv62
 COPY --from=presets       /opt/jusync/presets /opt/jusync/presets
 
@@ -323,6 +325,7 @@ RUN set -eux; \
              /usr/local/bin/jusync-preset /usr/local/bin/jusync-anim-dt \
              /usr/local/bin/jusync-frame-index /usr/local/bin/anari-env.sh \
              /usr/local/bin/paraview /usr/local/bin/pvserver \
+             /usr/local/bin/jusync-broker-watch \
              /opt/pv62/anari-env.sh /opt/pv62/start-paraview-anari.sh \
              /root/Desktop/start-paraview.sh; \
     for p in fast-morph large-cloud mesh pathlines streamlines; do \

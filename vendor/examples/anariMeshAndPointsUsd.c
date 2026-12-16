@@ -237,6 +237,13 @@ int main(int argc, const char **argv)
     }
   }
 
+  // Fill the buffers before the first vertex.color arrays are created:
+  // anariNewArray1D captures the buffer contents at creation time, and the
+  // build helpers used to run only inside the loop, so the published colors
+  // were uninitialized heap (black points).
+  buildMeshGrid((int)dim, extent, 0.0f, meshPos, meshNrm, meshCol);
+  buildPointCloud(numPoints, 45.0f, 0.0f, dirs, ptPos, ptCol);
+
   ANARILibrary lib = anariLoadLibrary("usd", statusFunc, NULL);
   ANARIDevice dev = anariNewDevice(lib, "usd");
   if (!dev)
@@ -431,6 +438,21 @@ int main(int argc, const char **argv)
     anariCommitParameters(dev, pPos);
     anariSetParameter(dev, points, "vertex.position", ANARI_ARRAY, &pPos);
     anariRelease(dev, pPos);
+
+    // Colors are phase-dependent: republish them every frame, otherwise the
+    // stream keeps the colors captured at array creation.
+    if (useColors)
+    {
+      ANARIArray1D mCol = anariNewArray1D(dev, meshCol, 0, 0, ANARI_FLOAT32_VEC4, (uint64_t)nVerts);
+      anariCommitParameters(dev, mCol);
+      anariSetParameter(dev, mesh, "vertex.color", ANARI_ARRAY, &mCol);
+      anariRelease(dev, mCol);
+
+      ANARIArray1D pCol = anariNewArray1D(dev, ptCol, 0, 0, ANARI_FLOAT32_VEC3, (uint64_t)numPoints);
+      anariCommitParameters(dev, pCol);
+      anariSetParameter(dev, points, "vertex.color", ANARI_ARRAY, &pCol);
+      anariRelease(dev, pCol);
+    }
 
     // Device-level time selects the clip/geo key; the geometry-level time is
     // what the bridge stamps on the per-timestep stage.

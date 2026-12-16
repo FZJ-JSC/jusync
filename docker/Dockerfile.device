@@ -1,0 +1,50 @@
+# syntax=docker/dockerfile:1.7
+#
+# OBSOLETE - kept for provenance, superseded by docker/Dockerfile.scratch.
+#
+# This was the overlay that rebuilt the device and the examples on top of an
+# inherited image. The scratch recipe builds both from source in its own stages
+# (`device-build`, `examples-build`), pinned and asserted, so nothing in the
+# published image needs this file. It is only useful if you want a variant that
+# builds the device's own `examples/` tree (which is not part of the shipped
+# image) on top of an already-built tag.
+#
+# Requires anari-usd/ to be a submodule checked out at a commit that still has
+# examples/ (43ea492 or earlier - they moved to the anari-usd-rig repo in
+# 10fa108). See docs/EXTENDING.md §4.
+ARG BASE=paraview_anari_usd:6.2
+FROM ${BASE}
+
+ARG JOBS=8
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Same build-dep set the 6.0.8 recipe used for the device build; noble's oneTBB
+# satisfies OpenUSD 25.11 and the base image already carries the runtime .so's.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cmake ninja-build git pkg-config python3-dev \
+      libopenmpi-dev libzmq3-dev cppzmq-dev libssl-dev libtbb-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY anari-usd/ /src/anari-usd/
+
+RUN set -eux; \
+    test -d /src/anari-usd/examples || { \
+        echo "ERROR: anari-usd/examples is missing." >&2; \
+        echo "       Check the submodule out at 43ea492 or earlier (docs/EXTENDING.md)." >&2; \
+        exit 1; \
+    }; \
+    cmake -S /src/anari-usd -B /build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DANARI_ROOT_DIR=/usr/local \
+      -DCMAKE_PREFIX_PATH="/opt/usd;/usr/local" \
+      -DUSD_DEVICE_BUILD_VERSION_EXPLICIT=1 \
+      -DUSD_DEVICE_BUILD_EXAMPLES=ON \
+      -DUSD_DEVICE_MPI_ENABLED=OFF \
+ && cmake --build /build -j "${JOBS}" \
+ && cmake --install /build \
+ && rm -rf /build /src/anari-usd
+
+RUN ldconfig && ls -l /usr/local/lib/libanari_library_usd.so && ls /usr/local/bin/anari*
+
+LABEL org.opencontainers.image.description="paraview_anari_usd:6.2 with the ANARI-USD device and examples rebuilt from source"

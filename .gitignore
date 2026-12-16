@@ -92,7 +92,8 @@ tools/
 graphify-out/
 
 # Local planning docs / specs (kept on disk, not published)
-docs/
+docs/plans/
+docs/superpowers/
 
 # Generated ParaView preset data (regenerate with
 # examples/paraview-pathlines/make_particle_example.py; the 6.0.7 image bakes

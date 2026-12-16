@@ -270,12 +270,14 @@ int main(int argc, const char **argv)
 
   int frameIdx = 0;
   int frozen = 0;
+  int frozenFrame = 0;
   for (;;)
   {
     const double commitStart = nowMs();
 
     if (!frozen && freezeSec > 0 && (nowMs() - startMs) > freezeSec * 1000.0) {
       frozen = 1;
+      frozenFrame = frameIdx;
       printf("bigcloud: FROZEN at frame %d - positions static, commits continue\n",
           frameIdx);
       fflush(stdout);
@@ -293,7 +295,12 @@ int main(int argc, const char **argv)
     anariSetParameter(dev, mesh, "vertex.position", ANARI_ARRAY, &posArray);
     anariRelease(dev, posArray);
 
-    const double frameTime = stepTime ? timeZero + frameIdx * timeDt : timeZero;
+    // After freeze, keep committing at the last time key: republishing in
+    // place bounds the clip store and keeps file hashes static, so WAN
+    // clients finish downloads instead of being superseded every frame.
+    const double frameTime = stepTime
+        ? timeZero + (frozen ? frozenFrame : frameIdx) * timeDt
+        : timeZero;
     anariSetParameter(dev, dev, "usd::time", ANARI_FLOAT64, &frameTime);
     anariSetParameter(dev, mesh, "usd::time", ANARI_FLOAT64, &frameTime);
     anariCommitParameters(dev, dev);

@@ -19,6 +19,7 @@ We gratefully acknowledge the Bundesministerium für Forschung, Technologie und 
 - [Repository Layout](#repository-layout)
 - [Dependencies](#dependencies)
 - [Building](#building)
+- [Docker Image (ParaView 6.2)](#docker-image-paraview-62)
 - [CI/CD and Testing](#cicd-and-testing)
 - [HPC Pipeline](#hpc-pipeline)
   - [Build ANARI-SDK on Jülich](#build-anari-sdk-on-julich)
@@ -45,7 +46,6 @@ We gratefully acknowledge the Bundesministerium für Forschung, Technologie und 
   - [C FFI API](#c-ffi-anariusdmiddleware_ch)
   - [In-Situ / Zero-Copy Parse API](#in-situ--zero-copy-parse-api)
   - [C Structs](#c-structs)
-- [GUI Testing Application](#gui-testing-application)
 - [USD Processing Capabilities](#usd-processing-capabilities)
 - [Troubleshooting](#troubleshooting)
 
@@ -156,6 +156,7 @@ We gratefully acknowledge the Bundesministerium für Forschung, Technologie und 
 jusync/
 ├── CMakeLists.txt
 ├── README.md
+├── QUICKSTART.md             Five-minute Docker quickstart
 ├── include/                  Public C/C++ middleware API
 ├── src/                      Middleware implementation
 ├── tests/
@@ -165,6 +166,12 @@ jusync/
 │   │   └── usd_samples/
 │   └── scripts/
 ├── external/                 Git submodules and bundled dependencies
+├── vendor/                   ANARI example sources and ParaView presets
+├── patches/                  VTK patches used by docker/Dockerfile.scratch
+├── docker/                   ParaView 6.2 / ANARI-USD image recipe and README
+├── scripts/                  Docker build, push, verify and helper scripts
+├── docs/                     Docker build notes, bump runbook, setup guide
+├── examples/                 Preset generator examples
 ├── UnrealPlugin/
 │   └── JUSYNC/               Plugin metadata / sync helper location
 └── .github/
@@ -184,9 +191,9 @@ The middleware repository produces the shared library and headers consumed by th
 
 `examples/paraview-pathlines/` holds the generator for the `pathlines` preset
 (a 256-particle, 100-frame PVD that exercises the plugin's pathline renderer
-against a live ParaView/ANARI stream). Since 6.0.7 that preset is baked into
-`staticxg7/pv-anari-usd`, so it needs no setup; see the README in that
-directory to regenerate or vary it.
+against a live ParaView/ANARI stream). That preset is baked into the ParaView
+6.2 image (`staticxg7/paraview_anari_usd`, see `docker/README.md`), so it needs
+no setup; see the README in that directory to regenerate or vary it.
 
 ---
 
@@ -299,6 +306,25 @@ cmake --build build --config Release
 
 ---
 
+## Docker Image (ParaView 6.2)
+
+The ParaView 6.2 + ANARI-USD streaming image lives in this repository.
+[`docker/README.md`](docker/README.md) covers the self-contained
+`docker/Dockerfile.scratch` recipe, published tags, runtime ports and
+verification; [`QUICKSTART.md`](QUICKSTART.md) is the five-minute pull, run
+and connect walkthrough.
+
+Images are built and pushed manually from the repository root:
+
+```powershell
+.\scripts\build.ps1
+.\scripts\push.ps1 -Tag <tag>
+```
+
+GitHub Actions does not build or publish the container image.
+
+---
+
 ## CI/CD and Testing
 
 GitHub Actions is defined in:
@@ -307,7 +333,7 @@ GitHub Actions is defined in:
 .github/workflows/test.yml
 ```
 
-It uses a native CMake/CTest pipeline. It does **not** build or upload a Docker image artifact.
+It uses a native CMake/CTest pipeline. It does **not** build or upload a Docker image artifact; Docker builds and pushes are manual via `scripts/build.ps1` and `scripts/push.ps1` (see [Docker Image (ParaView 6.2)](#docker-image-paraview-62)).
 
 ### CI Jobs
 

@@ -1,18 +1,10 @@
-# Ignore build directories
-build_test/
-
-# Ignore test reports
-tests/reports/
-
-# Ignore unwanted test scripts
-run_usd_tests.sh
-generate_test_data.py
-
-# Ignore temporary files
-*.tmp
+.git
+.gitignore
+graphify-out
+reference
+presets
+docs
 *.log
-
-# Ignore editor and system files
-*.swp
-.DS_Store
-*.bak
+.superpowers
+**/.DS_Store
+anari-usd/.git

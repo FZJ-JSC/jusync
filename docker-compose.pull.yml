@@ -9,7 +9,7 @@
 # Pin the immutable date tag, not :6.2, when you need to reproduce a result.
 services:
   pv-desktop:
-    image: ${PV_IMAGE:-staticxg7/paraview_anari_usd:6.2-2026-11-10}
+    image: ${PV_IMAGE:-staticxg7/paraview_anari_usd:6.2-2026-12-14-r5}
     container_name: pv-desktop
     pull_policy: always
     ports:
@@ -19,6 +19,9 @@ services:
       - ./:/work
     environment:
       - JUSYNC_VNC_PASSWORD=${JUSYNC_VNC_PASSWORD:-jusync}
+      # ZMQ stream password. Leave unset to auto-generate a fresh one per run
+      # (printed in the broker startup banner / docker logs pv-desktop).
+      - ANARI_USD_PASSWORD=${ANARI_USD_PASSWORD:-}
       - NOVNC_PORT=${NOVNC_PORT:-6080}
       - VNC_PORT=${VNC_PORT:-5901}
       - JUSYNC_AUTOSTART_PV=${JUSYNC_AUTOSTART_PV:-0}

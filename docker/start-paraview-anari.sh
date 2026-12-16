@@ -13,11 +13,11 @@
 # preset.env) can still override fps/stride/curves.
 set -e
 
-# Resolve our own directory: the script is installed at /opt/pv61/ (canonical),
+# Resolve our own directory: the script is installed at /opt/pv62/ (canonical),
 # /opt/sender/ (legacy) and may be run straight from a checkout.
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ENV_FILE=""
-for candidate in "$SELF_DIR/anari-env.sh" /opt/pv61/anari-env.sh \
+for candidate in "$SELF_DIR/anari-env.sh" /opt/pv62/anari-env.sh \
                  /usr/local/bin/anari-env.sh; do
     if [ -f "$candidate" ]; then
         ENV_FILE="$candidate"
@@ -93,7 +93,7 @@ if [ -z "${PVDIR:-}" ] || [ ! -x "${PVDIR}/bin/paraview" ]; then
     if [ -x "$SELF_DIR/bin/paraview" ]; then
         PVDIR="$SELF_DIR"
     else
-        PVDIR=/opt/pv61
+        PVDIR=/opt/pv62
     fi
 fi
 export PVDIR

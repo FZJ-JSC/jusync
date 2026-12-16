@@ -31,7 +31,7 @@
 // device then receives the pipeline's own time as `usd::time` on the geometry.
 //
 // Build: g++ -O2 -shared -fPIC -o libpvtime.so pvtime.cpp -ldl
-// Use:   LD_PRELOAD=/opt/pv61/lib/libpvtime.so paraview ...
+// Use:   LD_PRELOAD=/opt/pv62/lib/libpvtime.so paraview ...
 // Debug: JUSYNC_PVTIME_DEBUG=1 prints the times it sees and serves.
 //        JUSYNC_PVTIME_SCOPE=any disables the caller check (debug only).
 

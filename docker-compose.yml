@@ -40,6 +40,9 @@ services:
       - ./:/work
     environment:
       - JUSYNC_VNC_PASSWORD=${JUSYNC_VNC_PASSWORD:-jusync}
+      # ZMQ stream password. Leave unset to auto-generate a fresh one per run
+      # (printed in the broker startup banner / docker logs pv-desktop).
+      - ANARI_USD_PASSWORD=${ANARI_USD_PASSWORD:-}
       # Keep the container side of the mapping in step with the host side.
       - NOVNC_PORT=${NOVNC_PORT:-6080}
       - VNC_PORT=${VNC_PORT:-5901}
