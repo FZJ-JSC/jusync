@@ -74,3 +74,29 @@ Thumbs.db
 # Add your project-specific temporary files here
 
 build_docker/
+
+# Local helper tools, not part of the library or Docker build
+tools/
+
+# Build outputs and prebuilt Windows binaries (rebuild from source or fetch
+# from GitHub Releases)
+*.dll
+*.lib
+*.exp
+*.pdb
+
+# Local helper tools, not part of the library or Docker build
+tools/
+
+# Build outputs and prebuilt Windows binaries (rebuild from source or fetch
+# from GitHub Releases)
+*.dll
+*.lib
+*.exp
+*.pdb
+
+# Local build, analysis and planning artifacts
+build-diag/
+graphify-out/
+.superpowers/
+docs/

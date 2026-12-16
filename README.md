@@ -136,7 +136,6 @@ We gratefully acknowledge the Bundesministerium für Forschung, Technologie und 
 - [x] **Worker discovery**: Query worker count, status, hostname, GPU info via ZMQ
 - [x] **Memory safety**: RAII patterns, pointer validation, bounds checking, atomic stats
 - [x] **Duplicate prevention**: Filename+rank duplicate detection and processing prevention
-- [x] **GUI testing tool**: Dear ImGui-based application at `tools/ReceiverUI`
 - [x] **CTest + GitHub Actions CI**: Separate CMake/CTest checks for build, USD, collision, error, performance, integration, and per-file tests
 
 ### Partial / Host-Side Features
@@ -165,7 +164,6 @@ jusync/
 │   ├── data/
 │   │   └── usd_samples/
 │   └── scripts/
-├── tools/
 │   └── ReceiverUI/           Optional Dear ImGui testing app
 ├── external/                 Git submodules and bundled dependencies
 ├── UnrealPlugin/
@@ -1216,42 +1214,6 @@ typedef struct {
 } CPointCloudLidarPoint_v1;
 #pragma pack(pop)
 ```
-
----
-
-## GUI Testing Application
-
-An optional Dear ImGui-based testing tool lives in:
-
-```
-tools/ReceiverUI
-```
-
-Build it with:
-
-```bash
-cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_JUSYNC_Receiver_GUI=ON
-
-cmake --build build --parallel
-```
-
-Run:
-
-```bash
-./build/tools/ReceiverUI/ReceiverUI
-```
-
-Features:
-
-- Real-time connection status and ZeroMQ state
-- File reception monitoring
-- 3D model viewer for loaded USD
-- Mesh data inspector
-- Texture preview and gradient extraction
-- Performance metrics
-- Point-cloud visualization
 
 ---
 
