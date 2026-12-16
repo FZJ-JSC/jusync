@@ -26,7 +26,7 @@ runs:
       uses: actions/download-artifact@v4
       with:
         name: jusync-test-payload
-        path: .
+        path: build
 
     - name: Make test tool executable
       shell: bash

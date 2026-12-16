@@ -90,7 +90,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: jusync-test-payload
-          path: .
+          path: build
 
       - name: Run clang-tidy
         id: clang-tidy
