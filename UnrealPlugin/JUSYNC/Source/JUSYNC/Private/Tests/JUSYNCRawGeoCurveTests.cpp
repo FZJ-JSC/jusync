@@ -134,7 +134,7 @@ bool FJUSYNCRawGeoCurveSingleTest::RunTest(const FString& Parameters)
 
     FJUSYNCCompactMeshRef Mesh;
     TestTrue(TEXT("payload ingests"),
-        JUSYNCRawGeoCurves::IngestAndBuild(Buffer, TEXT("clips/Wave_Geom__0.geo"), Header, Mesh));
+        JUSYNCRawGeoCurves::IngestAndBuild(Buffer.GetData(), static_cast<SIZE_T>(Buffer.Num()), TEXT("clips/Wave_Geom__0.geo"), Header, Mesh));
     TestTrue(TEXT("mesh produced"), Mesh.IsValid());
     if (!Mesh.IsValid())
     {
@@ -229,7 +229,7 @@ bool FJUSYNCRawGeoCurveDegenerateTest::RunTest(const FString& Parameters)
 
     FJUSYNCCompactMeshRef Mesh;
     TestTrue(TEXT("degenerate payload ingests"),
-        JUSYNCRawGeoCurves::IngestAndBuild(Buffer, TEXT("clips/Degenerate_Geom__0.geo"), Header, Mesh));
+        JUSYNCRawGeoCurves::IngestAndBuild(Buffer.GetData(), static_cast<SIZE_T>(Buffer.Num()), TEXT("clips/Degenerate_Geom__0.geo"), Header, Mesh));
     TestTrue(TEXT("mesh produced"), Mesh.IsValid());
     if (!Mesh.IsValid())
     {
@@ -265,7 +265,7 @@ namespace
         {
             return false;
         }
-        return JUSYNCRawGeoCurves::IngestAndBuild(Buffer, Filename, Header, OutMesh);
+        return JUSYNCRawGeoCurves::IngestAndBuild(Buffer.GetData(), static_cast<SIZE_T>(Buffer.Num()), Filename, Header, OutMesh);
     }
 
     FVector3f CurveRingCenter(const FJUSYNCCompactMeshData& Mesh, int32 NodeIndex)
@@ -767,7 +767,7 @@ bool FJUSYNCRawGeoBrokerCurveE2ETest::RunTest(const FString& Parameters)
             anari_usd_protocol::JUSYNC_RAWGEO_TOPOLOGY_LINEAR_CURVES);
 
         FJUSYNCCompactMeshRef Mesh;
-        if (!JUSYNCRawGeoCurves::IngestAndBuild(Payload, *File, Header, Mesh))
+        if (!JUSYNCRawGeoCurves::IngestAndBuild(Payload.GetData(), static_cast<SIZE_T>(Payload.Num()), *File, Header, Mesh))
         {
             AddError(FString::Printf(TEXT("failed to ingest %s"), *File));
             continue;

@@ -59,8 +59,12 @@ public:
     UFUNCTION(BlueprintCallable, Category = "JUSYNC|Connection")
     static void StopJUSYNCReceiving();
 
+    // Empty Username/Password/SessionId fall back to JUSYNC_USERNAME /
+    // JUSYNC_PASSWORD / JUSYNC_SESSION_ID env vars; SessionId auto-generates.
     UFUNCTION(BlueprintCallable, Category = "JUSYNC|Broker", DisplayName = "Connect to ANARI USD Broker")
-    static bool ConnectToANARIUSDBroker(const FString& BrokerEndpoint = TEXT("tcp://localhost:5556"), int32 TimeoutMs = 5000);
+    static bool ConnectToANARIUSDBroker(const FString& BrokerEndpoint = TEXT("tcp://localhost:5556"), int32 TimeoutMs = 5000,
+                                        const FString& Username = TEXT(""), const FString& Password = TEXT(""),
+                                        const FString& SessionId = TEXT(""));
 
     UFUNCTION(BlueprintCallable, Category = "JUSYNC|Broker", DisplayName = "Disconnect from ANARI USD Broker")
     static void DisconnectFromANARIUSDBroker();
@@ -170,6 +174,11 @@ public:
 
     UFUNCTION(BlueprintCallable, Category = "JUSYNC|Texture", CallInEditor)
     static UTexture2D* CreateUETextureFromJUSYNC(const FJUSYNCTextureData& TextureData);
+
+    // Single-copy decode path: writes the decoded pixels straight into the
+    // texture mip instead of materialising an intermediate pixel array.
+    UFUNCTION(BlueprintCallable, Category = "JUSYNC|Texture", CallInEditor)
+    static UTexture2D* CreateUETextureFromBuffer(const TArray<uint8>& Buffer);
 
     UFUNCTION(BlueprintCallable, Category = "JUSYNC|Texture")
     static bool WriteGradientLineAsPNG(const TArray<uint8>& Buffer, const FString& OutputPath);

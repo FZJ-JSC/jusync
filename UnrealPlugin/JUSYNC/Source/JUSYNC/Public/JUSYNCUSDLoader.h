@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "JUSYNCTypes.h"
 #include "JUSYNCStreamBuilder.h"
+#include "JUSYNCFileView.h"
 
 class UJUSYNCSubsystem;
 
@@ -45,9 +46,13 @@ public:
     static bool ParseBufferCompact(UJUSYNCSubsystem* Subsystem, const TArray<uint8>& Buffer, const FString& Filename,
         TArray<FJUSYNCCompactMeshRef>& OutMeshes, TArray<FJUSYNCPointCloudRef>& OutPointClouds);
 
+    /** Parses caller-owned bytes in place (no intermediate TArray copy). */
+    static bool ParseBufferCompactMemory(UJUSYNCSubsystem* Subsystem, const uint8* Data, int64 Size, const FString& Filename,
+        TArray<FJUSYNCCompactMeshRef>& OutMeshes, TArray<FJUSYNCPointCloudRef>& OutPointClouds);
+
     static void ParseAsync(
         UJUSYNCSubsystem* Subsystem,
-        TArray<uint8>&& Buffer,
+        FJUSYNCFileView&& View,
         FString Filename,
         TArray<FColor> LUT,
         uint64 LUTVersion,

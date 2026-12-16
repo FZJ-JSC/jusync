@@ -55,6 +55,16 @@ bool FJUSYNCUSDLoader::ParseBufferCompact(UJUSYNCSubsystem* Subsystem, const TAr
     return Subsystem->LoadUSDFullCompactFromBuffer(Buffer, Filename, OutMeshes, OutPointClouds);
 }
 
+bool FJUSYNCUSDLoader::ParseBufferCompactMemory(UJUSYNCSubsystem* Subsystem, const uint8* Data, int64 Size, const FString& Filename,
+    TArray<FJUSYNCCompactMeshRef>& OutMeshes, TArray<FJUSYNCPointCloudRef>& OutPointClouds)
+{
+    if (!Subsystem)
+    {
+        return false;
+    }
+    return Subsystem->LoadUSDFullCompactFromMemory(Data, Size, Filename, OutMeshes, OutPointClouds);
+}
+
 void FJUSYNCUSDLoader::BakeLUTIntoCompactMesh(FJUSYNCCompactMeshData& Mesh, const TArray<FColor>& LUT)
 {
     if (LUT.Num() <= 1)
@@ -182,7 +192,7 @@ static void JUSYNCBuildPrebuiltStreams(FJUSYNCParsedFileResult& Result)
 
 void FJUSYNCUSDLoader::ParseAsync(
     UJUSYNCSubsystem* Subsystem,
-    TArray<uint8>&& Buffer,
+    FJUSYNCFileView&& View,
     FString Filename,
     TArray<FColor> LUT,
     uint64 LUTVersion,
@@ -199,7 +209,7 @@ void FJUSYNCUSDLoader::ParseAsync(
     TWeakObjectPtr<UJUSYNCSubsystem> WeakSubsystem = Subsystem;
 
     FFunctionGraphTask::CreateAndDispatchWhenReady(
-        [WeakSubsystem, Buffer = MoveTemp(Buffer), Filename = MoveTemp(Filename), LUT = MoveTemp(LUT), LUTVersion, bPrebuildStreams, FileIndex, Rank, Generation, HashLo, HashHi, SampleId, Size, OnGameThread = MoveTemp(OnGameThread)]() mutable
+        [WeakSubsystem, View = MoveTemp(View), Filename = MoveTemp(Filename), LUT = MoveTemp(LUT), LUTVersion, bPrebuildStreams, FileIndex, Rank, Generation, HashLo, HashHi, SampleId, Size, OnGameThread = MoveTemp(OnGameThread)]() mutable
         {
             FJUSYNCParsedFileResult Result;
             Result.Filename = MoveTemp(Filename);
@@ -214,7 +224,7 @@ void FJUSYNCUSDLoader::ParseAsync(
 
             if (UJUSYNCSubsystem* S = WeakSubsystem.Get())
             {
-                Result.bParsed = FJUSYNCUSDLoader::ParseBufferCompact(S, Buffer, Result.Filename, Result.CompactMeshes, Result.CompactPointClouds);
+                Result.bParsed = View.IsValid() && FJUSYNCUSDLoader::ParseBufferCompactMemory(S, View.GetData(), View.Num(), Result.Filename, Result.CompactMeshes, Result.CompactPointClouds);
                 if (Result.bParsed)
                 {
                     Result.bHasCompactMeshes = true;

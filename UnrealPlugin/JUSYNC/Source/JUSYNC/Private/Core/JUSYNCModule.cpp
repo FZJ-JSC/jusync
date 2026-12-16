@@ -24,7 +24,7 @@
 #include "Windows/HideWindowsPlatformTypes.h"
 #endif
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 #include "AnariUsdMiddleware.h"
 #if WITH_ANARI_USD_MIDDLEWARE
 #include "AnariUsdMiddleware_C.h"
@@ -65,7 +65,7 @@ void FJUSYNCModule::StartupModule() {
     try {
         DetectAndLogPlatform();
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
         UE_LOG(LogJUSYNC, Log, TEXT("Compiled with middleware support"));
 
         if (!InitializePlatformSpecific()) {
@@ -115,7 +115,7 @@ void FJUSYNCModule::DetectAndLogPlatform() {
 }
 
 bool FJUSYNCModule::InitializePlatformSpecific() {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 
 #if PLATFORM_WINDOWS
     return InitializeWindows();

@@ -1,4 +1,5 @@
 #include "AnariUsdClient.h"
+#include "AnariUsdAuth.h"
 #include "MiddlewareLogging.h"
 #include "StreamDiagnostics.h"
 
@@ -28,7 +29,9 @@ AnariUsdClient::~AnariUsdClient() {
     disconnect(500); // Quick shutdown in destructor
 }
 
-bool AnariUsdClient::connect(const char* brokerEndpoint, int timeoutMs) {
+bool AnariUsdClient::connect(const char* brokerEndpoint, int timeoutMs,
+                             const char* username, const char* password,
+                             const char* sessionId) {
     std::lock_guard<std::mutex> lock(connectionMutex);
 
     if (connectionStatus.load() == ConnectionStatus::Connected) {
@@ -105,6 +108,31 @@ bool AnariUsdClient::connect(const char* brokerEndpoint, int timeoutMs) {
             return false;
         }
 
+        authUsername_ = username ? username : "";
+        if (authUsername_.empty()) {
+            const char* e = getenv("JUSYNC_USERNAME");
+            if (e && e[0]) authUsername_ = e;
+        }
+        authPassword_ = password ? password : "";
+        if (authPassword_.empty()) {
+            const char* e = getenv("JUSYNC_PASSWORD");
+            if (e && e[0]) authPassword_ = e;
+        }
+        sessionId_ = sessionId ? sessionId : "";
+        if (sessionId_.empty()) {
+            const char* e = getenv("JUSYNC_SESSION_ID");
+            if (e && e[0]) sessionId_ = e;
+        }
+        if (sessionId_.empty()) sessionId_ = anari_usd_auth::generateSessionName();
+
+        if (!performAuthHandshake(timeoutMs)) {
+            MIDDLEWARE_LOG_ERROR("Authentication with broker failed (session '%s')",
+                                 sessionId_.c_str());
+            cleanup();
+            connectionStatus.store(ConnectionStatus::Error);
+            return false;
+        }
+
         connectionStats.reset();
         shutdownRequested.store(false);
 
@@ -125,6 +153,103 @@ bool AnariUsdClient::connect(const char* brokerEndpoint, int timeoutMs) {
         MIDDLEWARE_LOG_ERROR("Exception during connection: %s", e.what());
         cleanup();
         connectionStatus.store(ConnectionStatus::Error);
+        return false;
+    }
+}
+
+bool AnariUsdClient::performAuthHandshake(int timeoutMs) {
+    try {
+        auto sendAuth = [this](const void* data, size_t size) -> bool {
+            zmq::message_t delim(0);
+            if (!zmqSocket->send(delim, zmq::send_flags::sndmore)) return false;
+            zmq::message_t msg(size);
+            memcpy(msg.data(), data, size);
+            auto r = zmqSocket->send(msg, zmq::send_flags::none);
+            return r && r.value() == size;
+        };
+
+        // Reads [delim][payload] pairs until an auth-type message arrives.
+        // Anything else (e.g. a stray notification) is skipped; the dispatcher
+        // is not running yet, so this thread owns the socket.
+        auto recvAuth = [this](zmq::message_t& payload) -> size_t {
+            for (;;) {
+                zmq::message_t delim;
+                auto d = zmqSocket->recv(delim, zmq::recv_flags::none);
+                if (!d) return 0;
+                auto r = zmqSocket->recv(payload, zmq::recv_flags::none);
+                if (!r) return 0;
+                if (payload.size() < 8) continue;
+                uint32_t magic = 0, type = 0;
+                memcpy(&magic, payload.data(), 4);
+                memcpy(&type, static_cast<const uint8_t*>(payload.data()) + 4, 4);
+                if (magic != ANARI_USD_MAGIC) continue;
+                if (type == static_cast<uint32_t>(ZmqMessageType::AUTH_CHALLENGE) ||
+                    type == static_cast<uint32_t>(ZmqMessageType::AUTH_RESULT))
+                    return payload.size();
+            }
+        };
+
+        ZmqAuthInit init;
+        init.setSessionId(sessionId_);
+        init.setUsername(authUsername_);
+        if (!sendAuth(&init, sizeof(init))) {
+            MIDDLEWARE_LOG_ERROR("Failed to send AUTH_INIT");
+            return false;
+        }
+        MIDDLEWARE_LOG_INFO("Auth handshake started (user '%s', session '%s')",
+                            authUsername_.empty() ? "anonymous" : authUsername_.c_str(),
+                            sessionId_.c_str());
+
+        zmq::message_t payload;
+        size_t n = recvAuth(payload);
+        if (n < 8) {
+            MIDDLEWARE_LOG_ERROR("No auth reply from broker (timeout, or broker predates the auth protocol)");
+            return false;
+        }
+        uint32_t type = 0;
+        memcpy(&type, static_cast<const uint8_t*>(payload.data()) + 4, 4);
+
+        if (type == static_cast<uint32_t>(ZmqMessageType::AUTH_CHALLENGE)) {
+            if (n < sizeof(ZmqAuthChallenge)) {
+                MIDDLEWARE_LOG_ERROR("Malformed AUTH_CHALLENGE (%zu bytes)", n);
+                return false;
+            }
+            if (authPassword_.empty()) {
+                MIDDLEWARE_LOG_ERROR("Broker requires a password - set JUSYNC_PASSWORD or pass one to connect()");
+                return false;
+            }
+            ZmqAuthChallenge challenge;
+            memcpy(&challenge, payload.data(), sizeof(challenge));
+            ZmqAuthResponse response;
+            anari_usd_auth::authDigest(authPassword_, challenge.nonce, response.digest);
+            if (!sendAuth(&response, sizeof(response))) {
+                MIDDLEWARE_LOG_ERROR("Failed to send AUTH_RESPONSE");
+                return false;
+            }
+            n = recvAuth(payload);
+            if (n < 8) {
+                MIDDLEWARE_LOG_ERROR("No auth result from broker after challenge");
+                return false;
+            }
+            memcpy(&type, static_cast<const uint8_t*>(payload.data()) + 4, 4);
+        }
+
+        if (type != static_cast<uint32_t>(ZmqMessageType::AUTH_RESULT) ||
+            n < sizeof(ZmqAuthResult)) {
+            MIDDLEWARE_LOG_ERROR("Unexpected auth reply type %u (%zu bytes)", type, n);
+            return false;
+        }
+        ZmqAuthResult result;
+        memcpy(&result, payload.data(), sizeof(result));
+        if (result.status != 0) {
+            MIDDLEWARE_LOG_ERROR("Broker denied authentication: %s", result.getReason().c_str());
+            return false;
+        }
+        MIDDLEWARE_LOG_INFO("Authenticated with broker (session '%s')", sessionId_.c_str());
+        return true;
+
+    } catch (const zmq::error_t& e) {
+        MIDDLEWARE_LOG_ERROR("Auth handshake ZMQ error: %s (errno: %d)", e.what(), e.num());
         return false;
     }
 }
@@ -2022,7 +2147,10 @@ void AnariUsdClient::dispatcherThread() {
                                         if (self->explicitDisconnect.load()) {
                                             break; // deliberate close during teardown
                                         }
-                                        if (self->connect(endpoint.c_str(), timeout)) {
+                                        if (self->connect(endpoint.c_str(), timeout,
+                                                          self->authUsername_.c_str(),
+                                                          self->authPassword_.c_str(),
+                                                          self->sessionId_.c_str())) {
                                             MIDDLEWARE_LOG_INFO(
                                                 "Heartbeat auto-reconnect succeeded (attempt %d)",
                                                 attempt);

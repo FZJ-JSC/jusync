@@ -129,7 +129,9 @@ void UJUSYNCBlueprintLibrary::StopJUSYNCReceiving()
     }
 }
 
-bool UJUSYNCBlueprintLibrary::ConnectToANARIUSDBroker(const FString& BrokerEndpoint, int32 TimeoutMs)
+bool UJUSYNCBlueprintLibrary::ConnectToANARIUSDBroker(const FString& BrokerEndpoint, int32 TimeoutMs,
+                                                      const FString& Username, const FString& Password,
+                                                      const FString& SessionId)
 {
     UJUSYNCSubsystem* Subsystem = GetJUSYNCSubsystem();
     if (!Subsystem)
@@ -138,7 +140,7 @@ bool UJUSYNCBlueprintLibrary::ConnectToANARIUSDBroker(const FString& BrokerEndpo
         return false;
     }
 
-    bool bResult = Subsystem->ConnectToBroker(BrokerEndpoint, TimeoutMs);
+    bool bResult = Subsystem->ConnectToBroker(BrokerEndpoint, TimeoutMs, Username, Password, SessionId);
     if (bResult)
     {
         UE_LOG(LogJUSYNC, Log, TEXT("Connected to ANARI USD broker at %s"), *BrokerEndpoint);
@@ -1062,6 +1064,23 @@ UTexture2D* UJUSYNCBlueprintLibrary::CreateUETextureFromJUSYNC(const FJUSYNCText
     }
 
     return Result;
+}
+
+UTexture2D* UJUSYNCBlueprintLibrary::CreateUETextureFromBuffer(const TArray<uint8>& Buffer)
+{
+    if (!ValidateBufferSize(Buffer, TEXT("CreateUETextureFromBuffer")))
+    {
+        return nullptr;
+    }
+
+    UJUSYNCSubsystem* Subsystem = GetJUSYNCSubsystem();
+    if (!Subsystem)
+    {
+        UE_LOG(LogJUSYNC, Error, TEXT("JUSYNC Subsystem not available"));
+        return nullptr;
+    }
+
+    return Subsystem->CreateUETextureFromBuffer(Buffer);
 }
 
 bool UJUSYNCBlueprintLibrary::WriteGradientLineAsPNG(const TArray<uint8>& Buffer, const FString& OutputPath)

@@ -11,6 +11,7 @@
 #include "MiddlewareLogging.h"
 #include "CollisionProcessor.h"     // NEW: collision types / data
 #include "AnariUsdMessages.h"       // FileInfo struct
+#include "FileView.h"               // zero-copy download view
 
 #ifndef ANARI_USD_MIDDLEWARE_API
 # ifdef _WIN32
@@ -101,7 +102,11 @@ public:
     void shutdown();
     bool isConnected() const;
 
-    bool connectToBroker(const char* brokerEndpoint, int timeoutMs = 5000);
+    // nullptr credentials fall back to JUSYNC_USERNAME / JUSYNC_PASSWORD /
+    // JUSYNC_SESSION_ID env vars; an empty session id is auto-generated.
+    bool connectToBroker(const char* brokerEndpoint, int timeoutMs = 5000,
+                         const char* username = nullptr, const char* password = nullptr,
+                         const char* sessionId = nullptr);
     void disconnectFromBroker();
     bool isBrokerConnected() const;
 
@@ -113,6 +118,12 @@ public:
                                uint8_t* outBuffer, size_t outCapacity,
                                size_t& outSize, int& outStatus, int timeoutMs = 30000,
                                uint64_t abortHandle = 0);
+
+    // Downloads filename into a view.  A single-chunk file is aliased in the
+    // transport buffer (no copy); a split file is assembled once.
+    bool requestFileView(const std::string& filename, int32_t targetRank,
+                         FileView& outView, int timeoutMs = 30000,
+                         uint64_t abortHandle = 0);
 
     uint64_t createAbortToken();
     bool triggerAbortToken(uint64_t handle);
@@ -194,6 +205,16 @@ public:
     void stopReceiving();
 
     TextureData CreateTextureFromBuffer(const std::vector<uint8_t>& buffer);
+
+    /// Decode a texture without copying the decoded pixels into a vector.
+    /// @param outData malloc-owned RGBA pixels; release with FreeTextureBuffer().
+    /// @return true when the outputs are valid.
+    bool CreateTextureFromBufferOwning(const uint8_t* buffer, size_t bufferSize,
+                                       int& outWidth, int& outHeight, int& outChannels,
+                                       unsigned char** outData, size_t& outSize);
+
+    /// Release a buffer returned by CreateTextureFromBufferOwning().
+    static void FreeTextureBuffer(unsigned char* data);
 
     bool LoadUSDBuffer(const std::vector<uint8_t>& buffer,
                        const std::string& fileName,

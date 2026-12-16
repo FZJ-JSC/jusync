@@ -28,7 +28,7 @@ namespace JUSYNCRawGeoCurves
                       const anari_usd_protocol::JusyncRawGeoHeader& Hdr,
                       FJUSYNCRawGeoCurvePayload& Out);
 
-    bool IngestAndBuild(const TArray<uint8>& Buffer, const FString& Filename,
+    bool IngestAndBuild(const uint8* Data, SIZE_T Size, const FString& Filename,
                         const anari_usd_protocol::JusyncRawGeoHeader& Hdr,
                         FJUSYNCCompactMeshRef& OutMesh);
 

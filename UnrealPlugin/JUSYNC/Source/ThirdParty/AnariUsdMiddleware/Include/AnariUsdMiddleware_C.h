@@ -248,6 +248,15 @@ ANARI_USD_MIDDLEWARE_C_API int FillUSDFullCompact_C(
     CPointCloudDataFill* clouds,
     size_t cloud_count);
 
+// Same as FillUSDFullCompact_C, but mesh points/normals are written directly in
+// UE's left-handed (x, z, -y) convention.  Point clouds are unaffected.
+ANARI_USD_MIDDLEWARE_C_API int FillUSDFullCompactYUp_C(
+    void* handle,
+    CMeshDataFillCompact* meshes,
+    size_t mesh_count,
+    CPointCloudDataFill* clouds,
+    size_t cloud_count);
+
 ANARI_USD_MIDDLEWARE_C_API void FreeParsedUSD_C(void* handle);
 
 ANARI_USD_MIDDLEWARE_C_API void FreeUSDFullLayouts_C(
@@ -281,6 +290,23 @@ ANARI_USD_MIDDLEWARE_C_API int SetCollisionParameters_C(float simplification_rat
 
 ANARI_USD_MIDDLEWARE_C_API CTextureData CreateTextureFromBuffer_C(const unsigned char* buffer,
                                                                    size_t buffer_size);
+
+/* Handle-based texture decode: the decoded RGBA pixels stay owned by the
+   handle, so callers (e.g. a GPU upload) can read them without another copy.
+   Release with FreeTextureHandle_C. */
+typedef struct CTextureHandle CTextureHandle;
+
+ANARI_USD_MIDDLEWARE_C_API CTextureHandle* CreateTextureHandle_C(const unsigned char* buffer,
+                                                                 size_t buffer_size);
+
+ANARI_USD_MIDDLEWARE_C_API int GetTextureHandleData_C(CTextureHandle* handle,
+                                                      int* out_width,
+                                                      int* out_height,
+                                                      int* out_channels,
+                                                      const unsigned char** out_data,
+                                                      size_t* out_size);
+
+ANARI_USD_MIDDLEWARE_C_API void FreeTextureHandle_C(CTextureHandle* handle);
 
 ANARI_USD_MIDDLEWARE_C_API int WriteGradientLineAsPNG_C(const unsigned char* buffer,
                                                         size_t buffer_size,
@@ -408,6 +434,17 @@ ANARI_USD_MIDDLEWARE_C_API int ConnectToBroker_C(
     const char* broker_endpoint,
     int timeout_ms);
 
+/* Username/password/session handshake. NULL or empty credentials fall back to
+ * JUSYNC_USERNAME / JUSYNC_PASSWORD / JUSYNC_SESSION_ID env vars; an empty
+ * session id is auto-generated per run. The broker password is printed in its
+ * startup banner (or fixed via ANARI_USD_PASSWORD on the broker side). */
+ANARI_USD_MIDDLEWARE_C_API int ConnectToBrokerEx_C(
+    const char* broker_endpoint,
+    int timeout_ms,
+    const char* username,
+    const char* password,
+    const char* session_id);
+
 ANARI_USD_MIDDLEWARE_C_API void DisconnectFromBroker_C(void);
 
 ANARI_USD_MIDDLEWARE_C_API int IsBrokerConnected_C(void);
@@ -475,6 +512,28 @@ ANARI_USD_MIDDLEWARE_C_API int64_t RequestFileIntoBufferAbort_C(
     size_t out_capacity,
     size_t* out_size,
     uint64_t abort_handle);
+
+// Opaque read-only view over a downloaded file.  A single-chunk transfer is
+// exposed in place in the transport buffer (no payload copy); a split
+// transfer owns one assembled buffer.  The bytes stay valid until
+// FreeFileView_C.  Pass 0 for abort_handle to disable cancellation.
+typedef struct CFileView CFileView;
+
+ANARI_USD_MIDDLEWARE_C_API CFileView* RequestFileView_C(
+    const char* filename,
+    int32_t target_rank,
+    int timeout_ms,
+    uint64_t abort_handle);
+
+ANARI_USD_MIDDLEWARE_C_API const unsigned char* GetFileViewData_C(
+    const CFileView* view,
+    size_t* out_size);
+
+// 1 when the bytes alias the transport buffer, 0 when they are an assembled
+// copy (and for a null view).
+ANARI_USD_MIDDLEWARE_C_API int FileViewIsAliased_C(const CFileView* view);
+
+ANARI_USD_MIDDLEWARE_C_API void FreeFileView_C(CFileView* view);
 
 
 ANARI_USD_MIDDLEWARE_C_API uint64_t JusyncAbortCreate_C(void);

@@ -7,8 +7,10 @@
 #include "Async/ParallelFor.h"
 #include "HAL/PlatformTime.h"
 #include "JUSYNCElementNames.h"
+#include "JUSYNCPathlineManager.h"
+#include "Debug/JUSYNCStallLog.h"
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 #include "LidarPointCloud.h"
 #include "LidarPointCloudComponent.h"
 #include "LidarPointCloudActor.h"
@@ -32,9 +34,16 @@ static TAutoConsoleVariable<int32> CVarJusyncCloudMaxBlendMs(
     TEXT("completes between streamed samples instead of being retargeted forever."),
     ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarJusyncDebugFit(
+    TEXT("jusync.Debug.Fit"), 0,
+    TEXT("1 = log the dispatch and per-second fit/scale chain (diagnostic; off by default\n")
+    TEXT("so a normal session does not flood the output log)."),
+    ECVF_Default);
+
 static TAutoConsoleVariable<int32> CVarJusyncCloudSmooth(
-    TEXT("jusync.Morph.CloudSmooth"), 1,
-    TEXT("Per-frame smooth morphing of streamed clouds via in-place point updates (1) vs stepped ramp (0)."),
+    TEXT("jusync.Morph.CloudSmooth"), 0,
+    TEXT("Per-frame smooth morphing of streamed clouds via in-place point updates (0 = off).\n")
+    TEXT("Walks every displayed point and dirties every octree node; opt-in for small clouds."),
     ECVF_Default);
 
 static TAutoConsoleVariable<int32> CVarJusyncCloudRenderSmoothing(
@@ -42,9 +51,27 @@ static TAutoConsoleVariable<int32> CVarJusyncCloudRenderSmoothing(
     TEXT("1 = keep LidarPointCloud render-data smoothing during morphs (default 0 = disable for upload consistency)."),
     ECVF_Default);
 
+// Diagnostic: after every point-cloud swap, walk the whole displayed cloud and
+// compare each rendered position against the smooth-ramp source position.  It
+// touches millions of points on the game thread, so it must stay off in normal
+// playback; enable it only when investigating morph drift.
+static TAutoConsoleVariable<int32> CVarJusyncCloudVerifyResidual(
+    TEXT("jusync.Cloud.VerifyResidual"), 0,
+    TEXT("1 = after each cloud swap, walk every displayed point and log the maximum\n")
+    TEXT("position residual against the ramp (expensive; diagnostics only)."),
+    ECVF_Default);
+
 static TAutoConsoleVariable<int32> CVarJusyncCloudFixedSize(
-    TEXT("jusync.Morph.CloudFixedSize"), 1,
-    TEXT("1 (default) = render streamed clouds with FixedScreenSize scaling (octree-independent point size)."),
+    TEXT("jusync.Morph.CloudFixedSize"), 0,
+    TEXT("1 = force FixedScreenSize scaling on every streamed cloud, overriding the\n")
+    TEXT("spawner's POINT SCALING choice. Default 0 keeps the actor's own mode."),
+    ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarJusyncCloudPerNodePointScale(
+    TEXT("jusync.Spawner.PointSizePerNodeScale"), 8.0f,
+    TEXT("Size multiplier for the non-screen point scaling modes, which size a sprite\n")
+    TEXT("in octree cells while FixedScreenSize sizes it in screen percent. Without\n")
+    TEXT("this the per-node modes render as specks at the same slider value."),
     ECVF_Default);
 
 static TAutoConsoleVariable<FString> CVarJusyncCloudMaterial(
@@ -55,9 +82,9 @@ static TAutoConsoleVariable<FString> CVarJusyncCloudMaterial(
     ECVF_Default);
 
 static TAutoConsoleVariable<float> CVarJusyncCloudEmissiveFloor(
-    TEXT("jusync.Spawner.CloudEmissiveFloor"), 0.004f,
-    TEXT("M_JusyncCloud 'EmissiveFloor' param: point color * this goes to emissive. Keep <=1 to stay\n")
-    TEXT("below the bloom threshold."),
+    TEXT("jusync.Spawner.CloudEmissiveFloor"), 2547.0f,
+    TEXT("M_JusyncCloud 'EmissiveFloor' param: point color * this goes to emissive. Keep\n")
+    TEXT("<=1 for a lit look; above that the cloud self-lights and blooms."),
     ECVF_Default);
 
 static TAutoConsoleVariable<float> CVarJusyncCloudScreenSize(
@@ -79,6 +106,20 @@ static TAutoConsoleVariable<FString> CVarJusyncIgnoreElements(
 static TAutoConsoleVariable<int32> CVarJusyncAsyncCloudBuild(
     TEXT("jusync.AsyncCloudBuild"), 1,
     TEXT("Build streamed point clouds off the game thread (Epic async CreateFromData) and swap on completion."),
+    ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarJusyncCloudDynamicData(
+    TEXT("jusync.Cloud.DynamicData"), 1,
+    TEXT("1 (default) = insert streamed points straight into single-root dynamic storage while\n")
+    TEXT("building, instead of building a spatial octree and converting it after the swap.\n")
+    TEXT("Same render result as before, less work per update. 0 = classic static octree build."),
+    ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarJusyncCloudSmoothMaxPoints(
+    TEXT("jusync.Morph.CloudSmoothMaxPoints"), 1000000,
+    TEXT("Clouds with more points than this snap to the next sample instead of morphing.\n")
+    TEXT("Per-frame smooth morph touches every point on the game thread, which does not pay\n")
+    TEXT("off on multi-million point clouds. 0 disables the cap."),
     ECVF_Default);
 #endif
 
@@ -245,7 +286,7 @@ bool FJUSYNCPointCloudSpawner::EnqueuePointCloudForPlayback(FJUSYNCPointCloudRef
         return false;
     }
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     const bool bMorphPlayback = CVarJusyncCloudBlendMs.GetValueOnGameThread() > 0;
 
     if (!bMorphPlayback)
@@ -277,7 +318,7 @@ bool FJUSYNCPointCloudSpawner::EnqueuePointCloudForPlayback(FJUSYNCPointCloudRef
         return false;
     }
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     FPointCloudReadyEntry Entry;
     Entry.ElementName = PCData.ElementName;
     Entry.Key = JUSYNCElementNames::MakeRankedElementKey(PCData.ElementName, InRank);
@@ -320,18 +361,25 @@ bool FJUSYNCPointCloudSpawner::EnqueuePointCloudForPlayback(FJUSYNCPointCloudRef
         const TArray<FColor> LUT = GetGradientLUT();
         const bool bUseGradient = LUT.Num() > 0;
         Entry.Points.SetNum(PointCount);
-        for (int32 i = 0; i < PointCount; ++i)
+
+        // Pure per-point math with no UObject access, so convert in parallel: this
+        // used to be a serial 30k loop that cost ~5 ms of the game thread on every
+        // scrub step.
+        const TArray<FVector>& Positions = PCData.Positions;
+        const TArray<FColor>& Colors = PCData.Colors;
+        const TArray<float>& Widths = PCData.Widths;
+        ParallelFor(PointCount, [&](int32 i)
         {
-            const FVector& P = PCData.Positions[i];
+            const FVector& P = Positions[i];
             FColor Col;
             if (bHasColors)
             {
-                Col = PCData.Colors[i];
+                Col = Colors[i];
             }
-            else if (bUseGradient && PCData.Widths.Num() > i)
+            else if (bUseGradient && Widths.Num() > i)
             {
                 const int32 LUTIdx = FMath::Clamp(
-                    FMath::RoundToInt(PCData.Widths[i] * static_cast<float>(LUT.Num() - 1)),
+                    FMath::RoundToInt(Widths[i] * static_cast<float>(LUT.Num() - 1)),
                     0,
                     LUT.Num() - 1);
                 Col = LUT[LUTIdx];
@@ -344,7 +392,7 @@ bool FJUSYNCPointCloudSpawner::EnqueuePointCloudForPlayback(FJUSYNCPointCloudRef
             Entry.Points[i] = FLidarPointCloudPoint(
                 P.X, P.Y, P.Z,
                 Col.R / 255.f, Col.G / 255.f, Col.B / 255.f, Col.A / 255.f);
-        }
+        });
     }
 
     if (Entry.Points.Num() == 0)
@@ -371,7 +419,7 @@ bool FJUSYNCPointCloudSpawner::EnqueuePointCloud(const FJUSYNCPointCloudData& PC
 
 bool FJUSYNCPointCloudSpawner::IsElementFiltered(const FString& ElementName) const
 {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     const FString Spec = CVarJusyncIgnoreElements.GetValueOnGameThread();
 #else
     const FString Spec;
@@ -413,6 +461,7 @@ bool FJUSYNCPointCloudSpawner::HasAppliedFileHash(const FString& Filename, uint6
 
 bool FJUSYNCPointCloudSpawner::EnqueuePointCloud(FJUSYNCPointCloudData&& PCData, int32 InRank, bool bAllowNoGradient)
 {
+    JUSYNC_STALL_SCOPE("EnqueuePC");
     if (!PCData.IsValid() || !Owner.IsValid() || bShuttingDown.load()) return false;
 
     {
@@ -439,7 +488,7 @@ bool FJUSYNCPointCloudSpawner::EnqueuePointCloud(FJUSYNCPointCloudData&& PCData,
         return false;
     }
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (PCData.HasLidarPoints())
     {
         const int32 DirectPointCount = PCData.PointCount;
@@ -574,7 +623,7 @@ bool FJUSYNCPointCloudSpawner::EnqueuePointCloud(FJUSYNCPointCloudData&& PCData,
           Widths = MoveTemp(PCData.Widths), ElementName = MoveTemp(PCData.ElementName),
           InRank]()
     {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
         TArray<FColor> LocalLUT;
         {
             FScopeLock Lock(&this->GradientMutex);
@@ -653,7 +702,7 @@ bool FJUSYNCPointCloudSpawner::EnqueuePointCloud(FJUSYNCPointCloudData&& PCData,
     return true;
 }
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 ULidarPointCloud* FJUSYNCPointCloudSpawner::GetOrCreateCloudForComponent(ULidarPointCloudComponent* Comp)
 {
     if (!Comp)
@@ -672,9 +721,130 @@ ULidarPointCloud* FJUSYNCPointCloudSpawner::GetOrCreateCloudForComponent(ULidarP
     return Cloud;
 }
 
+static bool DecodeCloudPointIds(const FJUSYNCPointCloudData& Data, int32 Count, TArray<uint64>& Out)
+{
+    if (Count <= 0)
+    {
+        return false;
+    }
+
+    static const TCHAR* Candidates[] = { TEXT("particle_id"), TEXT("id"), TEXT("point_id") };
+    for (const TCHAR* Candidate : Candidates)
+    {
+        const FString Name = FJUSYNCPathlineManager::ResolveAttributeName(Data, Candidate);
+        const FJUSYNCPointAttribute* Attribute = Data.FindAttribute(Name);
+        if (!Attribute || Attribute->Components < 1 || Attribute->Components > 4 ||
+            Attribute->Values.Num() < static_cast<int64>(Count) * Attribute->Components)
+        {
+            continue;
+        }
+
+        Out.SetNumUninitialized(Count);
+        for (int32 Index = 0; Index < Count; ++Index)
+        {
+            uint64 Id = 0;
+            for (int32 Component = 0; Component < Attribute->Components; ++Component)
+            {
+                const uint32 Chunk = static_cast<uint32>(FMath::RoundToInt(
+                    Attribute->Values[Index * Attribute->Components + Component]));
+                Id |= static_cast<uint64>(Chunk & 0xFFFFu) << (16 * Component);
+            }
+            Out[Index] = Id;
+        }
+        return true;
+    }
+    return false;
+}
+
+static void MapWalkPositionsToPayload(const TArray<FVector3f>& WalkPos,
+                                      const TArray<FVector3f>& Target, const FVector3f& TargetOffset,
+                                      TArray<int32>& OutMap)
+{
+    OutMap.Init(INDEX_NONE, WalkPos.Num());
+    const int32 TargetN = FMath::Min(WalkPos.Num(), Target.Num());
+    if (TargetN <= 0)
+    {
+        return;
+    }
+
+    FVector3f Min(FLT_MAX, FLT_MAX, FLT_MAX);
+    FVector3f Max(-FLT_MAX, -FLT_MAX, -FLT_MAX);
+    for (int32 i = 0; i < TargetN; ++i)
+    {
+        const FVector3f P = Target[i] + TargetOffset;
+        Min = FVector3f(FMath::Min(Min.X, P.X), FMath::Min(Min.Y, P.Y), FMath::Min(Min.Z, P.Z));
+        Max = FVector3f(FMath::Max(Max.X, P.X), FMath::Max(Max.Y, P.Y), FMath::Max(Max.Z, P.Z));
+    }
+
+    const float ExtentSum = FMath::Max((Max - Min).X + (Max - Min).Y + (Max - Min).Z, 1e-3f);
+    const float Spacing = ExtentSum / (3.0f * FMath::Max(
+        FMath::Pow(static_cast<float>(TargetN), 1.0f / 3.0f), 1.0f));
+    const float Cell = FMath::Max(Spacing, 1e-3f);
+
+    const auto CellOf = [&](const FVector3f& P)
+    {
+        return FIntVector(
+            FMath::FloorToInt((P.X - Min.X) / Cell),
+            FMath::FloorToInt((P.Y - Min.Y) / Cell),
+            FMath::FloorToInt((P.Z - Min.Z) / Cell));
+    };
+
+    TMap<FIntVector, TArray<int32>> Grid;
+    Grid.Reserve(TargetN);
+    for (int32 i = 0; i < TargetN; ++i)
+    {
+        Grid.FindOrAdd(CellOf(Target[i] + TargetOffset)).Add(i);
+    }
+
+    ParallelFor(WalkPos.Num(), [&](int32 Slot)
+    {
+        const FVector3f& P = WalkPos[Slot];
+        const FIntVector C = CellOf(P);
+        float BestSq = FLT_MAX;
+        int32 Best = INDEX_NONE;
+        for (int32 dz = -2; dz <= 2; ++dz)
+        {
+            for (int32 dy = -2; dy <= 2; ++dy)
+            {
+                for (int32 dx = -2; dx <= 2; ++dx)
+                {
+                    const TArray<int32>* Bucket = Grid.Find(FIntVector(C.X + dx, C.Y + dy, C.Z + dz));
+                    if (!Bucket)
+                    {
+                        continue;
+                    }
+                    for (int32 Index : *Bucket)
+                    {
+                        const float DistSq = (Target[Index] + TargetOffset - P).SizeSquared();
+                        if (DistSq < BestSq)
+                        {
+                            BestSq = DistSq;
+                            Best = Index;
+                        }
+                    }
+                }
+            }
+        }
+        if (Best == INDEX_NONE)
+        {
+            for (int32 Index = 0; Index < TargetN; ++Index)
+            {
+                const float DistSq = (Target[Index] + TargetOffset - P).SizeSquared();
+                if (DistSq < BestSq)
+                {
+                    BestSq = DistSq;
+                    Best = Index;
+                }
+            }
+        }
+        OutMap[Slot] = Best;
+    });
+}
+
 void FJUSYNCPointCloudSpawner::StartAsyncCloudBuild(const FString& Key, FPointCloudReadyEntry&& Entry, AActor* Actor,
                                                     double EarliestApply, bool bChainStep, bool bChainFinal)
 {
+    JUSYNC_STALL_SCOPE("StartCloudBuild");
     if (Entry.Points.Num() == 0 || bShuttingDown.load())
     {
         return;
@@ -689,13 +859,11 @@ void FJUSYNCPointCloudSpawner::StartAsyncCloudBuild(const FString& Key, FPointCl
 
     if (!bChainStep && F->bDeferred && !F->bBuilding)
     {
-        const uint64 DeferredGeneration = F->Generation;
-        OnAsyncCloudBuildFinished(Key, DeferredGeneration, true);
+        DiscardInFlightCloud(Key);
 
-        Existing = InFlightBuilds.Find(Key);
-        if (Existing)
+        if (TSharedRef<FInFlightCloudBuild>* Reused = InFlightBuilds.Find(Key))
         {
-            F = *Existing;
+            F = *Reused;
         }
         else
         {
@@ -764,6 +932,7 @@ void FJUSYNCPointCloudSpawner::StartAsyncCloudBuild(const FString& Key, FPointCl
 
 void FJUSYNCPointCloudSpawner::OnAsyncCloudBuildFinished(const FString& Key, uint64 Generation, bool bSuccess)
 {
+    JUSYNC_STALL_SCOPE("CloudBuildFinished");
     TSharedRef<FInFlightCloudBuild>* Found = InFlightBuilds.Find(Key);
     if (Found && (*Found)->Generation == Generation && ((*Found)->bBuilding || (*Found)->bDeferred))
     {
@@ -844,7 +1013,8 @@ void FJUSYNCPointCloudSpawner::OnAsyncCloudBuildFinished(const FString& Key, uin
                     ReplacedCloud = Comp->GetPointCloud();
 
                     const TArray<int32>* Map = CloudWalkInputIdx.Find(Key);
-                    if (Map && IsValid(ReplacedCloud) && F.RampPos.Num() > 0)
+                    if (CVarJusyncCloudVerifyResidual.GetValueOnGameThread() > 0
+                        && Map && IsValid(ReplacedCloud) && F.RampPos.Num() > 0)
                     {
                         const FVector3f NewNegOffset = (FVector3f)(-Cloud->LocationOffset);
                         float ResidMax = 0.f;
@@ -887,7 +1057,21 @@ void FJUSYNCPointCloudSpawner::OnAsyncCloudBuildFinished(const FString& Key, uin
                     }
                     if (F.RampPos.Num() > 0)
                     {
+                        const int32 DisplayedCount = F.RampPos.Num();
                         CloudDisplayPos.Add(Key, MoveTemp(F.RampPos));
+
+                        TArray<uint64> DisplayIds;
+                        if (F.SourcePayload.IsValid() &&
+                            DecodeCloudPointIds(*F.SourcePayload, DisplayedCount, DisplayIds))
+                        {
+                            CloudDisplayIds.Add(Key, MoveTemp(DisplayIds));
+                        }
+                        else
+                        {
+                            CloudDisplayIds.Remove(Key);
+                        }
+
+                        CloudSlotIds.Remove(Key);
                     }
 
                     if (F.SourcePayload.IsValid())
@@ -1061,6 +1245,38 @@ void FJUSYNCPointCloudSpawner::AbortDeferredSwap(const FString& Key)
     }
 }
 
+void FJUSYNCPointCloudSpawner::DiscardInFlightCloud(const FString& Key)
+{
+    TSharedRef<FInFlightCloudBuild>* Found = InFlightBuilds.Find(Key);
+    if (!Found)
+    {
+        return;
+    }
+    FInFlightCloudBuild& F = **Found;
+
+    if (F.bBuilding)
+    {
+        F.bChainAborted = true;
+        F.bHasPending = false;
+        F.PendingReplacement = FPointCloudReadyEntry();
+        return;
+    }
+
+    if (ULidarPointCloud* Stale = F.CloudRef.IsValid()
+        ? Cast<ULidarPointCloud>(F.CloudRef->Get()) : nullptr)
+    {
+        if (!IsPlaybackCachedCloud(Stale))
+        {
+            Stale->MarkAsGarbage();
+        }
+    }
+    F.CloudRef.Reset();
+    F.bDeferred = false;
+    F.bHasPending = false;
+    F.PendingReplacement = FPointCloudReadyEntry();
+    InFlightBuilds.Remove(Key);
+}
+
 void FJUSYNCPointCloudSpawner::EnterPlaybackMode()
 {
     bPlaybackMode = true;
@@ -1075,6 +1291,8 @@ void FJUSYNCPointCloudSpawner::EnterPlaybackMode()
     SmoothMorphs.Empty();
     CloudWalkInputIdx.Empty();
     CloudDisplayPos.Empty();
+    CloudDisplayIds.Empty();
+    CloudSlotIds.Empty();
     CloudLastArrival.Empty();
 
     TArray<FString> Keys;
@@ -1088,6 +1306,12 @@ void FJUSYNCPointCloudSpawner::EnterPlaybackMode()
 void FJUSYNCPointCloudSpawner::SeedCloudDisplayPos(const FString& Key, AActor* InActor)
 {
     if (CloudDisplayPos.Contains(Key))
+    {
+        return;
+    }
+
+    // Only a morph reads this anchor; skip the 500k-point walk otherwise.
+    if (bPlaybackMode && CVarJusyncCloudBlendMs.GetValueOnGameThread() <= 0)
     {
         return;
     }
@@ -1117,39 +1341,17 @@ void FJUSYNCPointCloudSpawner::SeedCloudDisplayPos(const FString& Key, AActor* I
 void FJUSYNCPointCloudSpawner::PreparePointCloudForPlayback(const FString& Key)
 {
     RampChains.Remove(Key);
-    SmoothMorphs.Remove(Key);
-    CloudLastArrival.Remove(Key);
 
-    if (TSharedRef<FInFlightCloudBuild>* Found = InFlightBuilds.Find(Key))
-    {
-        FInFlightCloudBuild& F = **Found;
-        F.bHasPending = false;
-        F.PendingReplacement = FPointCloudReadyEntry();
-        F.bChainStep = false;
-        F.bChainFinal = false;
-
-        if (F.bBuilding)
-        {
-            F.bChainAborted = true;
-        }
-        else if (F.bDeferred)
-        {
-            F.EarliestApply = 0.0;
-            const uint64 Generation = F.Generation;
-            OnAsyncCloudBuildFinished(Key, Generation, true);
-            InFlightBuilds.Remove(Key);
-        }
-        else
-        {
-            InFlightBuilds.Remove(Key);
-        }
-    }
+    DiscardInFlightCloud(Key);
 
     SeedCloudDisplayPos(Key);
+
+    CloudSlotIds.Remove(Key);
 }
 
 void FJUSYNCPointCloudSpawner::TickCloudRamps(double NowSeconds)
 {
+    JUSYNC_STALL_SCOPE("TickCloudRamps");
     TArray<TPair<FString, uint64>> DeferredLandings;
     for (const TPair<FString, TSharedRef<FInFlightCloudBuild>>& Pair : InFlightBuilds)
     {
@@ -1231,14 +1433,18 @@ bool FJUSYNCPointCloudSpawner::TryDisplayCachedPlaybackCloud(
     }
     LidarActor->SetActorHiddenInGame(bPointCloudsHidden);
 
-    TArray<FVector3f> Displayed;
-    Displayed.Reserve(Built->GetNumPoints());
-    Built->ExecuteActionOnAllPoints(
-        [&](FLidarPointCloudPoint* P) { Displayed.Add(P->Location); },
-         false);  // bVisibleOnly
-    if (Displayed.Num() > 0)
+    // Only a morph reads this anchor.
+    if (!(bPlaybackMode && CVarJusyncCloudBlendMs.GetValueOnGameThread() <= 0))
     {
-        CloudDisplayPos.Add(Key, MoveTemp(Displayed));
+        TArray<FVector3f> Displayed;
+        Displayed.Reserve(Built->GetNumPoints());
+        Built->ExecuteActionOnAllPoints(
+            [&](FLidarPointCloudPoint* P) { Displayed.Add(P->Location); },
+             false);  // bVisibleOnly
+        if (Displayed.Num() > 0)
+        {
+            CloudDisplayPos.Add(Key, MoveTemp(Displayed));
+        }
     }
 
     PlaybackCloudReuse[HitIdx].LastUsedSeconds = FPlatformTime::Seconds();
@@ -1561,7 +1767,7 @@ void FJUSYNCPointCloudSpawner::SetGradientColorsEnabled(bool bEnabled)
 {
     bGradientColorsEnabled = bEnabled;
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     for (AActor* Actor : ActiveActors)
     {
         ALidarPointCloudActor* LidarActor = Cast<ALidarPointCloudActor>(Actor);
@@ -1576,7 +1782,7 @@ void FJUSYNCPointCloudSpawner::SetGradientColorsEnabled(bool bEnabled)
 #endif
 }
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 void FJUSYNCPointCloudSpawner::ApplyGradientColorsToCloud(ULidarPointCloud* Cloud)
 {
     if (!IsValid(Cloud) || Cloud->HasAnyFlags(RF_BeginDestroyed))
@@ -1668,15 +1874,6 @@ void FJUSYNCPointCloudSpawner::PruneGradientColorOriginals()
 
 namespace JUSyncCloudSmooth
 {
-    static inline int32 QKey(const FVector3f& V)
-    {
-        const FIntVector Q(
-            FMath::RoundToInt(V.X * 100.f),
-            FMath::RoundToInt(V.Y * 100.f),
-            FMath::RoundToInt(V.Z * 100.f));
-        return GetTypeHash(Q);
-    }
-
     static ULidarPointCloud* GetDisplayedCloud(AActor* Actor)
     {
         if (ALidarPointCloudActor* LA = Cast<ALidarPointCloudActor>(Actor))
@@ -1701,17 +1898,21 @@ bool FJUSYNCPointCloudSpawner::StartCloudSmoothMorph(const FString& Key, FPointC
         return false;
     }
 
+    const int32 ExpectedPts = Displayed->Num();
+    const FCloudSmoothMorph* Prev = SmoothMorphs.Find(Key);
+    const bool bContinueBlend = Prev && Prev->Actor == Actor
+        && Prev->Start.Num() == ExpectedPts
+        && Prev->Start.Num() == Prev->End.Num()
+        && T0 < Prev->T0 + Prev->Duration
+        && Duration <= Prev->Duration * 1.5;
+
     FCloudSmoothMorph Morph;
     Morph.Actor = Actor;
-    Morph.T0 = T0;
+    Morph.T0 = bContinueBlend ? Prev->T0 : T0;
     Morph.Duration = Duration;
 
-    const int32 ExpectedPts = Displayed->Num();
     Morph.Start.Reserve(ExpectedPts);
     Morph.End.Reserve(ExpectedPts);
-
-    const TArray<int32>* KnownMap = CloudWalkInputIdx.Find(Key);
-    const bool bReuseMap = (KnownMap && KnownMap->Num() == ExpectedPts);
 
     const FVector3f NegOffset = (FVector3f)(-Cloud->LocationOffset);
 
@@ -1736,71 +1937,89 @@ bool FJUSYNCPointCloudSpawner::StartCloudSmoothMorph(const FString& Key, FPointC
 
     TArray<int32> WalkToInput;
     WalkToInput.SetNumUninitialized(Walked);
+    for (int32 i = 0; i < Walked; ++i)
+    {
+        WalkToInput[i] = INDEX_NONE;
+    }
     int32 Held = 0;
 
-    if (bReuseMap)
+    TArray<FVector3f> NewPositions;
+    NewPositions.Reserve(NewPts.Num());
+    for (int64 Index = 0; Index < NewPts.Num(); ++Index)
     {
-        ParallelFor(Walked, [&](int32 i)
+        NewPositions.Add(NewPts[Index].Location);
+    }
+    MapWalkPositionsToPayload(WalkPos, NewPositions, NegOffset, WalkToInput);
+
+    {
+        const TArray<uint64>* SlotIds = CloudSlotIds.Find(Key);
+        TArray<uint64> NewIds;
+        const bool bHaveSlotIds = SlotIds && SlotIds->Num() == Walked;
+        const bool bNewIds = Entry.SourcePayload.IsValid() &&
+            DecodeCloudPointIds(*Entry.SourcePayload, NewCount, NewIds) && NewIds.Num() == NewCount;
+
+        if (bNewIds && bHaveSlotIds)
         {
-            WalkToInput[i] = (i < KnownMap->Num()) ? (*KnownMap)[i] : INDEX_NONE;
-        });
+            TMap<uint64, int32> ById;
+            ById.Reserve(NewIds.Num());
+            for (int32 Index = 0; Index < NewIds.Num(); ++Index)
+            {
+                ById.Add(NewIds[Index], Index);
+            }
+            for (int32 Slot = 0; Slot < Walked; ++Slot)
+            {
+                if (const int32* Found = ById.Find((*SlotIds)[Slot]))
+                {
+                    WalkToInput[Slot] = *Found;
+                }
+            }
+        }
+        else if (!bContinueBlend)
+        {
+            const TArray<uint64>* DisplayIds = CloudDisplayIds.Find(Key);
+            TArray<int32> WalkToShown;
+            if (DisplayIds && DisplayIds->Num() == Displayed->Num())
+            {
+                MapWalkPositionsToPayload(WalkPos, *Displayed, NegOffset, WalkToShown);
+            }
+
+            TArray<uint64> Bootstrap;
+            Bootstrap.SetNumUninitialized(Walked);
+            int32 Unmatched = 0;
+            for (int32 Slot = 0; Slot < Walked; ++Slot)
+            {
+                const int32 Shown = WalkToShown.IsValidIndex(Slot) ? WalkToShown[Slot] : INDEX_NONE;
+                if (DisplayIds && DisplayIds->IsValidIndex(Shown))
+                {
+                    Bootstrap[Slot] = (*DisplayIds)[Shown];
+                }
+                else
+                {
+                    Bootstrap[Slot] = 0;
+                    ++Unmatched;
+                }
+            }
+            if (Unmatched == 0)
+            {
+                CloudSlotIds.Add(Key, MoveTemp(Bootstrap));
+            }
+        }
+        else
+        {
+            CloudSlotIds.Remove(Key);
+        }
+    }
+
+    const bool bContinued = bContinueBlend && Prev->Start.Num() == Walked;
+    if (bContinued)
+    {
+        Morph.Start = Prev->Start;
+        Morph.T0 = Prev->T0;
     }
     else
     {
-        const int32 Pow2Exp = FMath::CeilLogTwo(FMath::Max(ExpectedPts * 2, 64));
-        const int32 TableSize = 1 << Pow2Exp;
-        const uint32 TableMask = static_cast<uint32>(TableSize - 1);
-        const auto SlotOf = [&](int32 K) { return static_cast<uint32>((uint64)static_cast<uint32>(K) * 0x9E3779B97F4A7C15ull) >> (64 - Pow2Exp); };
-
-        TArray<int32> Slots;
-        Slots.SetNumZeroed(TableSize);
-        TArray<int32> KeyOf;  // quantized key per input index
-        KeyOf.SetNumUninitialized(ExpectedPts);
-
-        ParallelFor(ExpectedPts, [&](int32 i)
-        {
-            const int32 K = JUSyncCloudSmooth::QKey((*Displayed)[i] + NegOffset);
-            KeyOf[i] = K;
-            uint32 h = SlotOf(K);
-            for (;;)
-            {
-                const int32 Prev = FPlatformAtomics::InterlockedCompareExchange(&Slots[h], i + 1, 0);
-                if (Prev == 0)
-                {
-                    break;  // claimed the slot
-                }
-                if (KeyOf[Prev - 1] == K)
-                {
-                    break;
-                }
-                h = (h + 1) & TableMask;
-            }
-        });
-
-        ParallelFor(Walked, [&](int32 i)
-        {
-            const int32 K = JUSyncCloudSmooth::QKey(WalkPos[i]);
-            uint32 h = SlotOf(K);
-            int32 Src = INDEX_NONE;
-            for (;;)
-            {
-                const int32 V = Slots[h];  // read-only after the build barrier
-                if (V == 0)
-                {
-                    break;
-                }
-                if (KeyOf[V - 1] == K)
-                {
-                    Src = V - 1;
-                    break;
-                }
-                h = (h + 1) & TableMask;
-            }
-            WalkToInput[i] = Src;
-        });
+        Morph.Start = MoveTemp(WalkPos);
     }
-
-    Morph.Start = MoveTemp(WalkPos);
     Morph.End.SetNumUninitialized(Walked);
     Morph.NewColors.SetNumUninitialized(Walked);
     FThreadSafeCounter Unmatched(0);
@@ -1829,10 +2048,7 @@ bool FJUSYNCPointCloudSpawner::StartCloudSmoothMorph(const FString& Key, FPointC
         return false;
     }
 
-    if (!bReuseMap)
-    {
-        CloudWalkInputIdx.Add(Key, MoveTemp(WalkToInput));
-    }
+    CloudWalkInputIdx.Add(Key, WalkToInput);
 
     if (CVarJusyncCloudRenderSmoothing.GetValueOnGameThread() <= 0)
     {
@@ -1848,7 +2064,7 @@ bool FJUSYNCPointCloudSpawner::StartCloudSmoothMorph(const FString& Key, FPointC
 
     UE_LOG(LogTemp, Log, TEXT("JUSYNC CloudMorph: SMOOTH START '%s' walk=%d new=%d held=%d blend=%.0fms cloudActors=%d off=%.1fcm%s"),
            *Key, Walked, NewCount, Held, Duration * 1000.0, ElementToActor.Num(),
-           Cloud->LocationOffset.Size(), bReuseMap ? TEXT(" (retarget)") : TEXT(""));
+           Cloud->LocationOffset.Size(), bContinueBlend ? TEXT(" (retarget)") : TEXT(""));
 
     SmoothMorphs.Add(Key, MoveTemp(Morph));
     return true;
@@ -1895,7 +2111,7 @@ void FJUSYNCPointCloudSpawner::AdvanceCloudSmoothMorphs(double NowSeconds)
 }
 #endif
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 float FJUSYNCPointCloudSpawner::ComputeSilhouetteScale(AActor* Actor) const
 {
     if (CVarJusyncLockSilhouette.GetValueOnGameThread() <= 0)
@@ -1973,6 +2189,11 @@ void FJUSYNCPointCloudSpawner::ApplyVisualSettings(ULidarPointCloudComponent* Co
         Comp->ScalingMethod = ELidarPointCloudScalingMethod::FixedScreenSize;
     }
 
+    if (Comp->ScalingMethod != ELidarPointCloudScalingMethod::FixedScreenSize)
+    {
+        Comp->PointSize *= FMath::Max(0.0f, CVarJusyncCloudPerNodePointScale.GetValueOnGameThread());
+    }
+
     float EffectiveScale = SpawnScale;
     if (AActor* OwningActor = Comp->GetOwner())
     {
@@ -1984,7 +2205,11 @@ void FJUSYNCPointCloudSpawner::ApplyVisualSettings(ULidarPointCloudComponent* Co
         OwningActor->SetActorScale3D(FVector(EffectiveScale));
         OwningActor->SetActorLocation(SpawnLocation + RotatedLocalCenter * (SpawnScale - EffectiveScale));
     }
-    if (EffectiveScale > KINDA_SMALL_NUMBER)
+    // Never shrink the splats when the cloud is magnified. PointSize is in world
+    // units for the fixed-size scaling methods; dividing it by the actor scale made
+    // a cloud fitted at ~35x render as sub-pixel dots (invisible in the viewport).
+    if (EffectiveScale > KINDA_SMALL_NUMBER
+        && Comp->ScalingMethod != ELidarPointCloudScalingMethod::FixedScreenSize)
     {
         Comp->PointSize /= EffectiveScale;
     }
@@ -2126,6 +2351,7 @@ void FJUSYNCPointCloudSpawner::ApplyVisualSettingsToActor(AActor* Actor)
 
 void FJUSYNCPointCloudSpawner::MaybeCalculateNormals(ULidarPointCloud* Cloud, AActor* Actor, int32 PointCount)
 {
+    JUSYNC_STALL_SCOPE("CalcNormals");
     if (!Cloud || !bCalculateNormals || PointCount <= 0 || PointCount > MaxPointsForNormals)
     {
         return;
@@ -2172,7 +2398,7 @@ AActor* FJUSYNCPointCloudSpawner::AllocateActor()
         {
             UntrackActorElement(Actor);
             Actor->SetActorEnableCollision(false);
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
             ApplyVisualSettingsToActor(Actor);
 #endif
             ApplyTransformToActor(Actor);
@@ -2238,7 +2464,7 @@ AActor* FJUSYNCPointCloudSpawner::AllocateActor()
             ActiveActors.Remove(Victim);
             UntrackActorElement(Victim);
             Victim->SetActorHiddenInGame(false);
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
             ApplyVisualSettingsToActor(Victim);
 #endif
             ApplyTransformToActor(Victim);
@@ -2256,7 +2482,7 @@ AActor* FJUSYNCPointCloudSpawner::AllocateActor()
     FActorSpawnParameters SpawnParams;
     SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     ALidarPointCloudActor* SpawnedActor = World->SpawnActor<ALidarPointCloudActor>(SpawnLocation, FRotator::ZeroRotator, SpawnParams);
 #else
     return nullptr;
@@ -2297,12 +2523,40 @@ void FJUSYNCPointCloudSpawner::UntrackActorElement(AActor* Actor)
         ElementToActor.Remove(*Key);
     }
     ActorToElement.Remove(Actor);
+    SpawnRevealStates.Remove(Actor);
 }
 
 AActor* FJUSYNCPointCloudSpawner::FindActorByElementKey(const FString& ElementKey) const
 {
-    const AActor* Found = ElementToActor.FindRef(ElementKey);
-    return (Found && Found->IsValidLowLevel()) ? const_cast<AActor*>(Found) : nullptr;
+    if (ElementKey.IsEmpty())
+    {
+        return nullptr;
+    }
+
+    if (const AActor* Found = ElementToActor.FindRef(ElementKey))
+    {
+        return Found->IsValidLowLevel() ? const_cast<AActor*>(Found) : nullptr;
+    }
+
+    // Actors are registered under ranked keys ("<name>_r<rank>"), but several callers
+    // (notably the pathline renderer, which only knows the canonical sample name) pass
+    // the unranked name. Without this fallback those callers silently miss the actor
+    // and fall back to a guess at its transform, which is how trails drifted off the
+    // points when the fitted cloud actor was scaled or offset.
+    const FString RankedPrefix = ElementKey + TEXT("_r");
+    for (const TPair<FString, AActor*>& Pair : ElementToActor)
+    {
+        if (!Pair.Key.StartsWith(RankedPrefix, ESearchCase::CaseSensitive))
+        {
+            continue;
+        }
+        const FString RankSuffix = Pair.Key.Mid(RankedPrefix.Len());
+        if (RankSuffix.IsNumeric() && Pair.Value && Pair.Value->IsValidLowLevel())
+        {
+            return Pair.Value;
+        }
+    }
+    return nullptr;
 }
 
 FString FJUSYNCPointCloudSpawner::GetElementKeyForActor(AActor* Actor) const
@@ -2343,6 +2597,30 @@ void FJUSYNCPointCloudSpawner::SetSpawnLocation(const FVector& In)
     SpawnLocation = In;
 }
 
+FBox FJUSYNCPointCloudSpawner::GetActiveCloudLocalBounds() const
+{
+    FBox Out(ForceInit);
+    for (AActor* Actor : ActiveActors)
+    {
+        if (!Actor || !Actor->IsValidLowLevel())
+        {
+            continue;
+        }
+        ALidarPointCloudActor* LidarActor = Cast<ALidarPointCloudActor>(Actor);
+        ULidarPointCloudComponent* Comp = LidarActor ? LidarActor->GetPointCloudComponent() : nullptr;
+        const ULidarPointCloud* Cloud = Comp ? Comp->GetPointCloud() : nullptr;
+        if (Cloud && Cloud->GetNumPoints() > 0)
+        {
+            const FBox B = Cloud->GetBounds();
+            if (B.IsValid)
+            {
+                Out += B;
+            }
+        }
+    }
+    return Out;
+}
+
 void FJUSYNCPointCloudSpawner::ReapplyTransformToAllActors()
 {
     for (AActor* Actor : ActiveActors)
@@ -2356,6 +2634,59 @@ void FJUSYNCPointCloudSpawner::ReapplyTransformToAllActors()
     }
 }
 
+void FJUSYNCPointCloudSpawner::SetSpawnReveal(float Seconds, float StartScale)
+{
+    SpawnRevealSeconds = FMath::Max(0.0f, Seconds);
+    SpawnRevealStartScale = FMath::Clamp(StartScale, 0.005f, 1.0f);
+}
+
+float FJUSYNCPointCloudSpawner::EvaluateSpawnReveal(AActor* Actor, double NowSeconds)
+{
+    if (!Actor || SpawnRevealSeconds <= 0.0f)
+    {
+        return 1.0f;
+    }
+
+    FSpawnRevealState& State = SpawnRevealStates.FindOrAdd(Actor);
+    if (State.bDone)
+    {
+        return 1.0f;
+    }
+
+    if (!HasRenderableCloud(Actor))
+    {
+        return SpawnRevealStartScale;
+    }
+
+    if (State.StartSeconds <= 0.0)
+    {
+        State.StartSeconds = NowSeconds;
+    }
+
+    const float Alpha = FMath::Clamp(
+        static_cast<float>(NowSeconds - State.StartSeconds) / SpawnRevealSeconds, 0.0f, 1.0f);
+    if (Alpha >= 1.0f)
+    {
+        State.bDone = true;
+        return 1.0f;
+    }
+
+    const float Eased = 1.0f - FMath::Pow(1.0f - Alpha, 3.0f);
+    return FMath::Lerp(SpawnRevealStartScale, 1.0f, Eased);
+}
+
+bool FJUSYNCPointCloudSpawner::HasRenderableCloud(AActor* Actor)
+{
+    ALidarPointCloudActor* LidarActor = Cast<ALidarPointCloudActor>(Actor);
+    if (!LidarActor)
+    {
+        return true;
+    }
+    ULidarPointCloudComponent* Comp = LidarActor->GetPointCloudComponent();
+    const ULidarPointCloud* Cloud = Comp ? Comp->GetPointCloud() : nullptr;
+    return Cloud && Cloud->GetNumPoints() > 0;
+}
+
 void FJUSYNCPointCloudSpawner::ApplyTransformToActor(AActor* Actor)
 {
     if (!Actor || !Actor->IsValidLowLevel())
@@ -2364,7 +2695,8 @@ void FJUSYNCPointCloudSpawner::ApplyTransformToActor(AActor* Actor)
     }
 
     const float SilhouetteScale = ComputeSilhouetteScale(Actor);
-    const float EffectiveScale = SpawnScale * SilhouetteScale;
+    float EffectiveScale = SpawnScale * SilhouetteScale;
+    EffectiveScale *= EvaluateSpawnReveal(Actor, FPlatformTime::Seconds());
     FVector LocalCenter = FVector::ZeroVector;
     if (ALidarPointCloudActor* LidarActor = Cast<ALidarPointCloudActor>(Actor))
     {
@@ -2383,10 +2715,11 @@ void FJUSYNCPointCloudSpawner::ApplyTransformToActor(AActor* Actor)
 
 void FJUSYNCPointCloudSpawner::Tick(float DeltaTime)
 {
+    JUSYNC_STALL_SCOPE("CloudSpawner.Tick");
     if (!Owner.IsValid()) return;
     FlushExpiredNoColorClouds();
     DrainReadyQueue();
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     const double NowSeconds = FPlatformTime::Seconds();
     TickCloudRamps(NowSeconds);
     AdvanceCloudSmoothMorphs(NowSeconds);
@@ -2405,6 +2738,84 @@ void FJUSYNCPointCloudSpawner::Tick(float DeltaTime)
 
     EnsureCloudEmissiveFloor();
 #endif
+
+    // [FitDbg] One line per second describing the scale chain of a live cloud actor.
+    // Diagnostic only: reads state, never calls EvaluateSpawnReveal (which mutates the
+    // reveal clock). Off unless jusync.Debug.Fit is set.
+    if (CVarJusyncDebugFit.GetValueOnGameThread() > 0)
+    {
+        static double LastFitDbgSeconds = 0.0;
+        const double NowDbg = FPlatformTime::Seconds();
+        if (NowDbg - LastFitDbgSeconds >= 1.0)
+        {
+            LastFitDbgSeconds = NowDbg;
+            AActor* DbgActor = nullptr;
+            for (AActor* Candidate : ActiveActors)
+            {
+                if (Candidate && Candidate->IsValidLowLevel())
+                {
+                    DbgActor = Candidate;
+                    break;
+                }
+            }
+            if (!DbgActor)
+            {
+                UE_LOG(LogTemp, Display, TEXT("[FitDbg] no active cloud actors (spawnScale=%.3f)"), SpawnScale);
+            }
+            else
+            {
+                ULidarPointCloudComponent* DbgComp = nullptr;
+                if (ALidarPointCloudActor* DbgLidar = Cast<ALidarPointCloudActor>(DbgActor))
+                {
+                    DbgComp = DbgLidar->GetPointCloudComponent();
+                }
+                const ULidarPointCloud* DbgCloud = DbgComp ? DbgComp->GetPointCloud() : nullptr;
+                const FBox DbgBounds = DbgCloud ? DbgCloud->GetBounds() : FBox(ForceInit);
+                const FVector DbgSize = DbgBounds.IsValid ? DbgBounds.GetSize() : FVector::ZeroVector;
+                const FVector DbgScale = DbgActor->GetActorScale3D();
+                const float Sil = ComputeSilhouetteScale(DbgActor);
+                const float Base = SpawnScale * Sil;
+                // Implied reveal factor = whatever multiplier is left over after
+                // spawn scale and silhouette, without touching the reveal state.
+                const float ImpliedReveal = (Base > KINDA_SMALL_NUMBER) ? (DbgScale.X / Base) : 0.0f;
+                const bool bHasState = SpawnRevealStates.Contains(TWeakObjectPtr<AActor>(DbgActor));
+                const FSpawnRevealState* DbgState = bHasState ? SpawnRevealStates.Find(TWeakObjectPtr<AActor>(DbgActor)) : nullptr;
+                const bool bDone = DbgState ? DbgState->bDone : false;
+                UE_LOG(LogTemp, Display,
+                    TEXT("[FitDbg] spawner=%p actors=%d %s spawnScale=%.3f silhouette=%.3f inferredReveal=%.3f ")
+                    TEXT("revealCfg=%.2fs/%.2f stateFound=%d done=%d renderable=%d ")
+                    TEXT("actorScale=(%.3f,%.3f,%.3f) loc=(%.0f,%.0f,%.0f) pts=%d cloudSize=(%.1f,%.1f,%.1f) renderedSize=(%.1f,%.1f,%.1f)"),
+                    this, ActiveActors.Num(), *DbgActor->GetName(), SpawnScale, Sil, ImpliedReveal,
+                    SpawnRevealSeconds, SpawnRevealStartScale, bHasState ? 1 : 0, bDone ? 1 : 0,
+                    HasRenderableCloud(DbgActor) ? 1 : 0,
+                    DbgScale.X, DbgScale.Y, DbgScale.Z,
+                    DbgActor->GetActorLocation().X, DbgActor->GetActorLocation().Y, DbgActor->GetActorLocation().Z,
+                    DbgCloud ? DbgCloud->GetNumPoints() : 0,
+                    DbgSize.X, DbgSize.Y, DbgSize.Z,
+                    DbgSize.X * DbgScale.X, DbgSize.Y * DbgScale.Y, DbgSize.Z * DbgScale.Z);
+            }
+        }
+    }
+
+    if (SpawnRevealSeconds > 0.0f)
+    {
+        TArray<AActor*> Revealing;
+        for (auto It = SpawnRevealStates.CreateIterator(); It; ++It)
+        {
+            if (!It.Key().IsValid())
+            {
+                It.RemoveCurrent();
+            }
+            else if (!It.Value().bDone)
+            {
+                Revealing.Add(It.Key().Get());
+            }
+        }
+        for (AActor* Actor : Revealing)
+        {
+            ApplyTransformToActor(Actor);
+        }
+    }
 }
 
 void FJUSYNCPointCloudSpawner::DrainReadyQueue()
@@ -2415,6 +2826,7 @@ void FJUSYNCPointCloudSpawner::DrainReadyQueue()
 
 void FJUSYNCPointCloudSpawner::DrainReadyQueueLocked()
 {
+    JUSYNC_STALL_SCOPE("DrainReady");
     if (ReadyQueue.Num() == 0) return;
 
     {
@@ -2498,11 +2910,13 @@ void FJUSYNCPointCloudSpawner::DrainReadyQueueLocked()
 
         ApplyTransformToActor(Actor);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
         const bool bPlaybackMorphNow = bPlaybackMode && CVarJusyncCloudBlendMs.GetValueOnGameThread() > 0;
         const bool bAllowCloudMorph = !bPlaybackMode || bPlaybackMorphNow;
+        // Must not depend on bAllowCloudMorph: a non-morphing step would fall
+        // back to a blocking SetData of 500k points per cloud.
         if (CVarJusyncAsyncCloudBuild.GetValueOnGameThread() > 0
-            && Entry.Points.Num() > 0 && !Entry.bNeedsRecolor && bAllowCloudMorph)
+            && Entry.Points.Num() > 0 && !Entry.bNeedsRecolor)
         {
             if (!bInPlaceUpdate)
             {
@@ -2528,8 +2942,9 @@ void FJUSYNCPointCloudSpawner::DrainReadyQueueLocked()
                 const bool bPlaybackMorph = bPlaybackMorphNow;
                 const double ArrivalGap = NowSeconds - CloudLastArrival.FindRef(Key);
                 const double LiveBlend = FMath::Clamp(ArrivalGap * 0.9, 0.12, FMath::Max(0.45, MaxBlend));
+                const double PlaybackWindow = FMath::Max(ForcedMs, 8) / 1000.0;
                 const double BlendSeconds = bPlaybackMorph
-                    ? FMath::Max(ForcedMs, 8) / 1000.0
+                    ? PlaybackWindow
                     : (ForcedMs > 0
                         ? ForcedMs / 1000.0
                         : LiveBlend);
@@ -2545,7 +2960,12 @@ void FJUSYNCPointCloudSpawner::DrainReadyQueueLocked()
                             TEXT("[Playback] morph '%s' %d pts over %.0fms"),
                             *Key, Entry.Points.Num(), BlendSeconds * 1000.0);
                     }
-                    StartAsyncCloudBuild(Key, MoveTemp(Entry), Actor, NowSeconds + BlendSeconds);
+                    double LandAt = NowSeconds + BlendSeconds;
+                    if (const FCloudSmoothMorph* Started = SmoothMorphs.Find(Key))
+                    {
+                        LandAt = Started->T0 + Started->Duration;
+                    }
+                    StartAsyncCloudBuild(Key, MoveTemp(Entry), Actor, LandAt);
                 }
                 else
                 {
@@ -2656,7 +3076,7 @@ void FJUSYNCPointCloudSpawner::DrainReadyQueueLocked()
 #endif
     }
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (GradientPendingActors.Num() > 0)
     {
         FScopeLock Lock(&GradientMutex);
@@ -2683,9 +3103,11 @@ void FJUSYNCPointCloudSpawner::DestroyAllActors()
         PendingNoColorClouds.Empty();
     }
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     RampChains.Reset();
     CloudDisplayPos.Reset();
+    CloudDisplayIds.Reset();
+    CloudSlotIds.Reset();
     CloudLastArrival.Reset();
     SmoothMorphs.Reset();
     CloudWalkInputIdx.Reset();
@@ -2709,8 +3131,9 @@ void FJUSYNCPointCloudSpawner::DestroyAllActors()
     ActorToElement.Empty();
     LastNormalCalcTime.Empty();
     GradientColorOriginals.Empty();
+    SpawnRevealStates.Empty();
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     for (auto& Pair : InFlightBuilds)
     {
         Pair.Value->PendingReplacement = FPointCloudReadyEntry();

@@ -434,6 +434,17 @@ ANARI_USD_MIDDLEWARE_C_API int ConnectToBroker_C(
     const char* broker_endpoint,
     int timeout_ms);
 
+/* Username/password/session handshake. NULL or empty credentials fall back to
+ * JUSYNC_USERNAME / JUSYNC_PASSWORD / JUSYNC_SESSION_ID env vars; an empty
+ * session id is auto-generated per run. The broker password is printed in its
+ * startup banner (or fixed via ANARI_USD_PASSWORD on the broker side). */
+ANARI_USD_MIDDLEWARE_C_API int ConnectToBrokerEx_C(
+    const char* broker_endpoint,
+    int timeout_ms,
+    const char* username,
+    const char* password,
+    const char* session_id);
+
 ANARI_USD_MIDDLEWARE_C_API void DisconnectFromBroker_C(void);
 
 ANARI_USD_MIDDLEWARE_C_API int IsBrokerConnected_C(void);

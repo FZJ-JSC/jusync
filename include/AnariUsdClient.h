@@ -141,7 +141,11 @@ public:
     AnariUsdClient(AnariUsdClient&&) = default;
     AnariUsdClient& operator=(AnariUsdClient&&) = default;
 
-    bool connect(const char* brokerEndpoint, int timeoutMs = 5000);
+    // nullptr credentials fall back to JUSYNC_USERNAME / JUSYNC_PASSWORD /
+    // JUSYNC_SESSION_ID env vars; an empty session id is auto-generated per run.
+    bool connect(const char* brokerEndpoint, int timeoutMs = 5000,
+                 const char* username = nullptr, const char* password = nullptr,
+                 const char* sessionId = nullptr);
     void disconnect(int gracefulTimeoutMs = 1000);
     bool isConnected() const;
     ConnectionStatus getConnectionStatus() const;
@@ -229,6 +233,10 @@ private:
     bool validateEndpoint(const std::string& endpoint) const;
     void cleanup();
 
+    // AUTH_INIT -> CHALLENGE -> RESPONSE -> RESULT exchange, run before the
+    // dispatcher starts so it owns the socket exclusively.
+    bool performAuthHandshake(int timeoutMs);
+
     bool sendRequest(const void* data, size_t size, uint32_t requestId);
 
     // Shared request/response loop for requestFile and requestFileView.
@@ -253,6 +261,11 @@ private:
     std::atomic<ConnectionStatus> connectionStatus{ConnectionStatus::Disconnected};
     std::atomic<bool> shutdownRequested{false};
     std::string brokerEndpoint;
+
+    // Retained for heartbeat auto-reconnect.
+    std::string authUsername_;
+    std::string authPassword_;
+    std::string sessionId_;
 
     std::string clientRoutingId;
 

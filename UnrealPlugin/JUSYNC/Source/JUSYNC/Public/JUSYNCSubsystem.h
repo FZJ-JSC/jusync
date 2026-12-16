@@ -3,7 +3,9 @@
 #include "CoreMinimal.h"
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "JUSYNCTypes.h"
+#include "JUSYNCFileView.h"
 #include "JUSYNCPointCloudSpawner.h"
+#include "JUSYNCStreamBuilder.h"
 #include "RealtimeMeshComponent.h"
 #include "RealtimeMeshSimple.h"
 #include "Mesh/RealtimeMeshBasicShapeTools.h"
@@ -15,7 +17,7 @@
 #include "UObject/SoftObjectPtr.h"
 #include <functional>
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 #include "AnariUsdMiddleware.h"
 #endif
 
@@ -117,6 +119,9 @@ public:
     bool LoadUSDFullFromBufferNoCopy(const TArray<uint8>& Buffer, const FString& Filename, TArray<FJUSYNCMeshData>& OutMeshData, TArray<FJUSYNCPointCloudData>& OutPointCloudData);
 
     bool LoadUSDFullCompactFromBuffer(const TArray<uint8>& Buffer, const FString& Filename, TArray<FJUSYNCCompactMeshRef>& OutMeshes, TArray<FJUSYNCPointCloudRef>& OutPointCloudData);
+
+    /** As LoadUSDFullCompactFromBuffer, but reads caller-owned bytes in place. */
+    bool LoadUSDFullCompactFromMemory(const uint8* Data, int64 Size, const FString& Filename, TArray<FJUSYNCCompactMeshRef>& OutMeshes, TArray<FJUSYNCPointCloudRef>& OutPointCloudData);
 
     UFUNCTION(BlueprintCallable, Category = "JUSYNC Texture")
     FJUSYNCTextureData CreateTextureFromBuffer(const TArray<uint8>& Buffer);
@@ -242,6 +247,11 @@ public:
     UFUNCTION(BlueprintCallable, Category = "JUSYNC Texture")
     UTexture2D* CreateUETextureFromJUSYNC(const FJUSYNCTextureData& TextureData);
 
+    // Decode directly into the transient texture mip, skipping the intermediate
+    // FJUSYNCTextureData::Data array used by CreateTextureFromBuffer.
+    UFUNCTION(BlueprintCallable, Category = "JUSYNC Texture")
+    UTexture2D* CreateUETextureFromBuffer(const TArray<uint8>& Buffer);
+
     UFUNCTION(BlueprintCallable, Category = "JUSYNC Materials")
     void PreloadCommonMaterials();
 
@@ -268,8 +278,13 @@ public:
     UFUNCTION()
     void HandleMessageReceivedForLibrary(const FString& Message);
 
+    // Empty Username/Password/SessionId fall back to JUSYNC_USERNAME /
+    // JUSYNC_PASSWORD / JUSYNC_SESSION_ID env vars; SessionId auto-generates.
+    // The broker password is printed in its startup banner (per run).
     UFUNCTION(BlueprintCallable, Category = "JUSYNC Broker")
-    bool ConnectToBroker(const FString& BrokerEndpoint = TEXT("tcp://localhost:5556"), int32 TimeoutMs = 5000);
+    bool ConnectToBroker(const FString& BrokerEndpoint = TEXT("tcp://localhost:5556"), int32 TimeoutMs = 5000,
+                         const FString& Username = TEXT(""), const FString& Password = TEXT(""),
+                         const FString& SessionId = TEXT(""));
 
     UFUNCTION(BlueprintCallable, Category = "JUSYNC Broker")
     void DisconnectFromBroker();
@@ -289,6 +304,10 @@ public:
     bool RequestFile(const FString& Filename, int32 TargetRank, int32 TimeoutMs, TArray<uint8>& OutData);
     bool RequestFileSized(const FString& Filename, int32 TargetRank, int32 TimeoutMs,
                           TArray<uint8>& OutData, uint64 ExpectedFileSize, uint64 AbortHandle = 0);
+
+    /** Downloads into a view: single-chunk files are aliased, not copied. */
+    bool RequestFileView(const FString& Filename, int32 TargetRank, int32 TimeoutMs,
+                         FJUSYNCFileView& OutView, uint64 AbortHandle = 0);
 
     UFUNCTION(BlueprintCallable, Category = "JUSYNC Broker", DisplayName = "Request Files Parallel (Sync)")
     bool RequestFilesParallel(
@@ -388,7 +407,7 @@ private:
     FProcessedMeshData ProcessMeshDataCPU(const FJUSYNCMeshData& MeshData);
     void ApplyProcessedMeshToComponent(const FProcessedMeshData& ProcessedData, URealtimeMeshComponent* RealtimeMeshComponent);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     TUniquePtr<anari_usd_middleware::AnariUsdMiddleware> Middleware;
 
     void HandleFileReceived(const anari_usd_middleware::FileData& FileData);
@@ -461,6 +480,9 @@ private:
     TUniquePtr<class FJUSYNCPointCloudSpawner> PCSpawner;
 
     TUniquePtr<class FJUSYNCMeshMorpher> MeshMorpher;
+
+    // Topology fingerprint per mesh: in-place update only when it is unchanged.
+    TMap<TWeakObjectPtr<URealtimeMeshComponent>, FJUSYNCMeshTopologySignature> MeshTopologySignatures;
 
     void CreateMetricsDisplay();
     void DestroyMetricsDisplay();

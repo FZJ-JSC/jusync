@@ -35,14 +35,14 @@
 #include "JUSYNCPointCloudSpawner.h"
 #include "JUSYNCMeshMorpher.h"
 #include "RawGeo/JUSYNCRawGeoCurves.h"
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 #include "LidarPointCloud.h"
 #include "LidarPointCloudComponent.h"
 #include "LidarPointCloudActor.h"
 #endif
 #include <atomic>
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 extern "C" {
 #include "AnariUsdMiddleware_C.h"
 #include "AnariUsdProtocol.h"
@@ -231,7 +231,7 @@ static UMaterialInterface* JUSYNCResolveMaterialForColoredMesh(
     return Provided;
 }
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 static TArray<FJUSYNCWorkerStatus> g_CapturedWorkers;
 static void WorkerListCallback(uint32_t count, const int32_t* ranks, const char** hostnames, const char** ips)
 {
@@ -250,79 +250,6 @@ static void WorkerListCallback(uint32_t count, const int32_t* ranks, const char*
 
 static TSet<FString> ProcessedFiles;
 static FCriticalSection ProcessedFilesCriticalSection;
-
-extern "C" void FileReceivedCallback_Static(const CFileData* file_data)
-{
-    UE_LOG(LogJUSYNC, Verbose, TEXT("File received callback triggered"));
-
-    if (!file_data)
-    {
-        UE_LOG(LogJUSYNC, Error, TEXT("FileReceivedCallback_Static: NULL file_data received"));
-        return;
-    }
-
-    FString Filename = UTF8_TO_TCHAR(file_data->filename);
-
-    {
-        FScopeLock Lock(&ProcessedFilesCriticalSection);
-        if (ProcessedFiles.Contains(Filename))
-        {
-            UE_LOG(LogJUSYNC, Log, TEXT("Skipping duplicate file: %s (already processed)"), *Filename);
-            return;
-        }
-        ProcessedFiles.Add(Filename);
-
-        if (ProcessedFiles.Num() >= 4096)
-        {
-            ProcessedFiles.Reset();
-        }
-    }
-
-    UE_LOG(LogJUSYNC, Verbose, TEXT("ZMQ file received: %s (type=%s, %d bytes)"),
-           *Filename, UTF8_TO_TCHAR(file_data->file_type), file_data->data_size);
-
-    UJUSYNCSubsystem* Subsystem = g_SubsystemInstance.load();
-    if (!Subsystem)
-    {
-        UE_LOG(LogJUSYNC, Error, TEXT("FileReceivedCallback_Static: g_SubsystemInstance is NULL"));
-        return;
-    }
-
-    FString CapturedFilename = file_data->filename[0] != '\0' ? FString(UTF8_TO_TCHAR(file_data->filename)) : TEXT("");
-    FString CapturedHash = file_data->hash[0] != '\0' ? FString(UTF8_TO_TCHAR(file_data->hash)) : TEXT("");
-    FString CapturedFileType = file_data->file_type[0] != '\0' ? FString(UTF8_TO_TCHAR(file_data->file_type)) : TEXT("");
-
-    TArray<uint8> DataCopy;
-    if (file_data->data && file_data->data_size > 0)
-    {
-        DataCopy.SetNum(file_data->data_size);
-        FMemory::Memcpy(DataCopy.GetData(), file_data->data, file_data->data_size);
-    }
-
-    AsyncTask(ENamedThreads::GameThread, [CapturedFilename = MoveTemp(CapturedFilename), CapturedHash = MoveTemp(CapturedHash), CapturedFileType = MoveTemp(CapturedFileType), DataCopy = MoveTemp(DataCopy)]()
-    {
-        UJUSYNCSubsystem* Subsystem = g_SubsystemInstance.load();
-        if (!Subsystem)
-        {
-            UE_LOG(LogJUSYNC, Error, TEXT("Async Task: g_SubsystemInstance is NULL on game thread"));
-            return;
-        }
-        if (!JUSYNCGameSessionActive())
-        {
-            return;
-        }
-
-        FJUSYNCFileData UEFileData;
-        UEFileData.Filename = CapturedFilename;
-        UEFileData.Hash = CapturedHash;
-        UEFileData.FileType = CapturedFileType;
-        UEFileData.Data = DataCopy;
-
-        Subsystem->HandleFileReceivedForLibrary(UEFileData);
-        Subsystem->OnFileReceived.Broadcast(UEFileData);
-
-    });
-}
 
 extern "C" void FileReceivedSpanCallback_Static(
     const char* filename,
@@ -662,20 +589,17 @@ static FJUSYNCMeshData ConvertCMeshDataToUE_Helper(const CMeshData& CMesh, bool 
     UEMesh.TypeName = FString(UTF8_TO_TCHAR(CMesh.type_name));
 
     size_t PointCount = CMesh.points_count / 3;
-    UEMesh.Vertices.Reserve(PointCount);
-
     const float* pointsPtr = CMesh.points;
+    UEMesh.Vertices.SetNumUninitialized(static_cast<int32>(PointCount));
     for (size_t i = 0; i < PointCount; ++i)
     {
         size_t idx = i * 3;
-        UEMesh.Vertices.Add(FVector(pointsPtr[idx], -pointsPtr[idx + 1], pointsPtr[idx + 2]));
+        UEMesh.Vertices[i] = FVector(pointsPtr[idx], pointsPtr[idx + 2], -pointsPtr[idx + 1]);
     }
 
     size_t IndexCount = CMesh.indices_count;
-    UEMesh.Triangles.Reserve(IndexCount);
-
     const uint32_t* indicesPtr = CMesh.indices;
-    UEMesh.Triangles.AddUninitialized(IndexCount);
+    UEMesh.Triangles.SetNumUninitialized(static_cast<int32>(IndexCount));
     for (size_t i = 0; i < IndexCount; ++i)
     {
         UEMesh.Triangles[i] = static_cast<int32>(indicesPtr[i]);
@@ -684,13 +608,13 @@ static FJUSYNCMeshData ConvertCMeshDataToUE_Helper(const CMeshData& CMesh, bool 
     if (CMesh.normals && CMesh.normals_count >= 3)
     {
         size_t NormalCount = CMesh.normals_count / 3;
-        UEMesh.Normals.SetNum(NormalCount);
+        UEMesh.Normals.SetNumUninitialized(static_cast<int32>(NormalCount));
 
         const float* normalsPtr = CMesh.normals;
         for (size_t i = 0; i < NormalCount; ++i)
         {
             size_t idx = i * 3;
-            UEMesh.Normals[i] = FVector(normalsPtr[idx], -normalsPtr[idx + 1], normalsPtr[idx + 2]);
+            UEMesh.Normals[i] = FVector(normalsPtr[idx], normalsPtr[idx + 2], -normalsPtr[idx + 1]);
         }
 
         for (int32 i = 0; i < UEMesh.Normals.Num(); ++i)
@@ -702,7 +626,7 @@ static FJUSYNCMeshData ConvertCMeshDataToUE_Helper(const CMeshData& CMesh, bool 
     if (CMesh.uvs && CMesh.uvs_count >= 2)
     {
         size_t UVCount = CMesh.uvs_count / 2;
-        UEMesh.UVs.SetNum(UVCount);
+        UEMesh.UVs.SetNumUninitialized(static_cast<int32>(UVCount));
 
         const float* uvsPtr = CMesh.uvs;
         for (size_t i = 0; i < UVCount; ++i)
@@ -898,7 +822,7 @@ void UJUSYNCSubsystem::ApplyLidarPerformanceCvars() const
 
 void UJUSYNCSubsystem::Deinitialize()
 {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     extern void JUSYNCFlushRawGeoMerges();
     JUSYNCFlushRawGeoMerges();
 #endif
@@ -940,7 +864,7 @@ bool UJUSYNCSubsystem::InitializeMiddleware(const FString& Endpoint)
         UE_LOG(LogJUSYNC, Log, TEXT("Set global instance: %p"), g_SubsystemInstance.load());
     }
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     extern void JUSYNCFlushRawGeoMerges();
     JUSYNCFlushRawGeoMerges();
 
@@ -990,7 +914,7 @@ void UJUSYNCSubsystem::ShutdownMiddleware()
 {
     FScopeLock Lock(&MiddlewareMutex);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (g_SubsystemInstance.load() == this)
     {
         g_SubsystemInstance.store(nullptr);
@@ -1007,7 +931,7 @@ bool UJUSYNCSubsystem::IsMiddlewareConnected() const
 {
     FScopeLock Lock(&MiddlewareMutex);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     bool bConnected = (IsConnected_C() == 1) && bIsInitialized.load();
 
     static int32 StatusCheckCount = 0;
@@ -1028,7 +952,7 @@ FString UJUSYNCSubsystem::GetStatusInfo() const
 {
     FScopeLock Lock(&MiddlewareMutex);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     const char* StatusCStr = GetStatusInfo_C();
     FString Status = FString(UTF8_TO_TCHAR(StatusCStr));
 
@@ -1043,7 +967,7 @@ bool UJUSYNCSubsystem::StartReceiving()
 {
     FScopeLock Lock(&MiddlewareMutex);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("Cannot start receiving - middleware not initialized"));
@@ -1076,15 +1000,16 @@ bool UJUSYNCSubsystem::StartReceiving()
     }
 
     return Result == 1;
-#endif
+#else
     return false;
+#endif
 }
 
 void UJUSYNCSubsystem::StopReceiving()
 {
     FScopeLock Lock(&MiddlewareMutex);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     StopReceiving_C();
     UE_LOG(LogJUSYNC, Log, TEXT("JUSYNC Stopped receiving"));
 #endif
@@ -1121,7 +1046,7 @@ void UJUSYNCSubsystem::HandleMessageReceivedForLibrary(const FString& Message)
 
 bool UJUSYNCSubsystem::LoadUSDFromBuffer(const TArray<uint8>& Buffer, const FString& Filename, TArray<FJUSYNCMeshData>& OutMeshData)
 {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 
     if (!bIsInitialized.load())
     {
@@ -1171,7 +1096,7 @@ bool UJUSYNCSubsystem::LoadUSDFromBuffer(const TArray<uint8>& Buffer, const FStr
 
 bool UJUSYNCSubsystem::LoadUSDFromDisk(const FString& FilePath, TArray<FJUSYNCMeshData>& OutMeshData)
 {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("JUSYNC Middleware not initialized"));
@@ -1216,7 +1141,7 @@ bool UJUSYNCSubsystem::LoadUSDFromDisk(const FString& FilePath, TArray<FJUSYNCMe
 
 bool UJUSYNCSubsystem::LoadUSDFullFromBuffer(const TArray<uint8>& Buffer, const FString& Filename, TArray<FJUSYNCMeshData>& OutMeshData, TArray<FJUSYNCPointCloudData>& OutPointCloudData)
 {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogTemp, Error, TEXT("JUSYNC: LoadUSDFullFromBuffer called but middleware is not initialized"));
@@ -1331,7 +1256,7 @@ bool UJUSYNCSubsystem::LoadUSDFullFromBuffer(const TArray<uint8>& Buffer, const 
 
 bool UJUSYNCSubsystem::LoadUSDFullFromBufferNoCopy(const TArray<uint8>& Buffer, const FString& Filename, TArray<FJUSYNCMeshData>& OutMeshData, TArray<FJUSYNCPointCloudData>& OutPointCloudData)
 {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogTemp, Error, TEXT("JUSYNC: LoadUSDFullFromBufferNoCopy called but middleware is not initialized"));
@@ -1501,7 +1426,7 @@ bool UJUSYNCSubsystem::LoadUSDFullFromBufferNoCopy(const TArray<uint8>& Buffer, 
 #endif
 }
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 static TAutoConsoleVariable<int32> CVarJusyncRawGeoProgressive(
     TEXT("jusync.RawGeo.Progressive"), 2,
     TEXT("RawGeo v2 refinement client policy. 2 (default) = emit coarse (subset 0) now, full cloud when all subsets merged; 1 = also emit after every subset; 0 = merge off (coarse-only, extra subsets dropped)."),
@@ -1696,22 +1621,22 @@ static bool JUSYNCMergeKeyFitsBudget(int64 FullN, FString& OutEvictNote)
     return GRawGeoMergeTotalPoints + FullN <= Budget;
 }
 
-static bool JUSYNCParseRawGeoBuffer(const TArray<uint8>& Buffer, const FString& Filename,
+static bool JUSYNCParseRawGeoBuffer(const uint8* Data, int64 Size, const FString& Filename,
                                     FJUSYNCPointCloudRef& OutCloud,
                                     TArray<FJUSYNCCompactMeshRef>& OutMeshes)
 {
     using namespace anari_usd_protocol;
 
-    if (Buffer.Num() < (int32)(2 * sizeof(uint32)))
+    if (!Data || Size < (int64)(2 * sizeof(uint32)))
         return false;
 
-    const uint8* Src = Buffer.GetData();
+    const uint8* Src = Data;
     uint32 MaybeVersion = 0;
     FMemory::Memcpy(&MaybeVersion, Src + offsetof(JusyncRawGeoHeader, version), sizeof(MaybeVersion));
     if (MaybeVersion < 1 || MaybeVersion > JUSYNC_RAWGEO_VERSION)
         return false;
     const size_t HdrSize = JusyncRawGeoHeader::header_bytes(MaybeVersion);
-    if ((size_t)Buffer.Num() < HdrSize)
+    if ((size_t)Size < HdrSize)
         return false;
 
     JusyncRawGeoHeader Hdr;
@@ -1723,14 +1648,14 @@ static bool JUSYNCParseRawGeoBuffer(const TArray<uint8>& Buffer, const FString& 
         Hdr.subset_count = 1;
         Hdr.full_num_points = Hdr.num_points;
     }
-    if (!Hdr.valid(Src, (size_t)Buffer.Num()))
+    if (!Hdr.valid(Src, (size_t)Size))
         return false;
 
     if (Hdr.version == JUSYNC_RAWGEO_VERSION &&
         Hdr.topology == JUSYNC_RAWGEO_TOPOLOGY_LINEAR_CURVES)
     {
         FJUSYNCCompactMeshRef CurveMesh;
-        if (!JUSYNCRawGeoCurves::IngestAndBuild(Buffer, Filename, Hdr, CurveMesh))
+        if (!JUSYNCRawGeoCurves::IngestAndBuild(Src, (SIZE_T)Size, Filename, Hdr, CurveMesh))
             return false;
         if (CurveMesh.IsValid())
         {
@@ -1755,7 +1680,7 @@ static bool JUSYNCParseRawGeoBuffer(const TArray<uint8>& Buffer, const FString& 
             return false;
         Expected += (uint64)Hdr.attr_uniform_count * Descs[a].components * sizeof(float);
     }
-    if ((uint64)Buffer.Num() < Expected)
+    if ((uint64)Size < Expected)
         return false;
 
     {
@@ -2150,7 +2075,31 @@ static TAutoConsoleVariable<int32> CVarJusyncMeshFlipWinding(
     TEXT("Swap the last two triangle indices on compact streamed meshes (backface fix knob, no rebuild needed)."),
     ECVF_Default);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+// The middleware normalizes every normal it emits (and substitutes a unit up
+// vector for invalid input), so re-normalizing here is a redundant per-vertex
+// sqrt.  Kept as a knob for data that does not come from the USD fill path.
+static TAutoConsoleVariable<int32> CVarJusyncMeshNormalizeNormals(
+    TEXT("jusync.Mesh.NormalizeNormals"),
+    0,
+    TEXT("Re-normalize compact mesh normals after the USD fill. The middleware already emits unit normals; enable only for foreign data."),
+    ECVF_Default);
+
+// Diagnostic: hashes every point byte and logs bounds once per load.  This
+// used to run unconditionally and dominated load time on large meshes.
+static TAutoConsoleVariable<int32> CVarJusyncMeshHashLog(
+    TEXT("jusync.Mesh.HashLog"),
+    0,
+    TEXT("Log a per-mesh FNV hash of the point buffer and its bounds (expensive, diagnostics only)."),
+    ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarJusyncMeshInPlaceUpdates(
+    TEXT("jusync.Mesh.InPlaceUpdates"),
+    1,
+    TEXT("1 = update vertex streams in place when the mesh topology is unchanged (default);\n")
+    TEXT("0 = always rebuild and re-upload the full section group."),
+    ECVF_Default);
+
+#if WITH_ANARI_USD_MIDDLEWARE
 static void JUSYNCFinalizeCurveMesh(FJUSYNCCompactMeshData& Mesh)
 {
     if (CVarJusyncMeshFlipWinding.GetValueOnAnyThread() != 0)
@@ -2174,11 +2123,16 @@ static void JUSYNCFinalizeCurveMesh(FJUSYNCCompactMeshData& Mesh)
 
 bool UJUSYNCSubsystem::LoadUSDFullCompactFromBuffer(const TArray<uint8>& Buffer, const FString& Filename, TArray<FJUSYNCCompactMeshRef>& OutMeshes, TArray<FJUSYNCPointCloudRef>& OutPointCloudData)
 {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+    return LoadUSDFullCompactFromMemory(Buffer.GetData(), Buffer.Num(), Filename, OutMeshes, OutPointCloudData);
+}
+
+bool UJUSYNCSubsystem::LoadUSDFullCompactFromMemory(const uint8* Data, int64 Size, const FString& Filename, TArray<FJUSYNCCompactMeshRef>& OutMeshes, TArray<FJUSYNCPointCloudRef>& OutPointCloudData)
+{
+#if WITH_ANARI_USD_MIDDLEWARE
     OutMeshes.Empty();
     OutPointCloudData.Empty();
 
-    if (Buffer.Num() == 0)
+    if (Size <= 0 || !Data)
     {
         UE_LOG(LogTemp, Warning, TEXT("JUSYNC: LoadUSDFullCompactFromBuffer called with empty buffer"));
         return false;
@@ -2186,12 +2140,12 @@ bool UJUSYNCSubsystem::LoadUSDFullCompactFromBuffer(const TArray<uint8>& Buffer,
 
     {
         uint32 MaybeMagic = 0;
-        FMemory::Memcpy(&MaybeMagic, Buffer.GetData(), sizeof(MaybeMagic));
+        FMemory::Memcpy(&MaybeMagic, Data, sizeof(MaybeMagic));
         if (MaybeMagic == anari_usd_protocol::JUSYNC_RAWGEO_MAGIC)
         {
             FJUSYNCPointCloudRef Cloud;
             TArray<FJUSYNCCompactMeshRef> CurveMeshes;
-            if (JUSYNCParseRawGeoBuffer(Buffer, Filename, Cloud, CurveMeshes))
+            if (JUSYNCParseRawGeoBuffer(Data, Size, Filename, Cloud, CurveMeshes))
             {
                 for (const FJUSYNCCompactMeshRef& CurveMesh : CurveMeshes)
                 {
@@ -2218,7 +2172,7 @@ bool UJUSYNCSubsystem::LoadUSDFullCompactFromBuffer(const TArray<uint8>& Buffer,
                 return true;
             }
             UE_LOG(LogTemp, Warning, TEXT("JUSYNC: RawGeo magic but malformed payload for '%s' (%d bytes)"),
-                *Filename, Buffer.Num());
+                *Filename, static_cast<int32>(Size));
             return false;
         }
     }
@@ -2242,7 +2196,7 @@ bool UJUSYNCSubsystem::LoadUSDFullCompactFromBuffer(const TArray<uint8>& Buffer,
     {
         FScopeLock Lock(&ParseMutex);
         Result = QueryUSDFullLayout_C(
-            Buffer.GetData(), Buffer.Num(), FilenameCStr,
+            Data, static_cast<size_t>(Size), FilenameCStr,
             &ParseHandle, &MeshLayouts, &MeshCount,
             &CloudLayouts, &CloudCount
         );
@@ -2251,7 +2205,7 @@ bool UJUSYNCSubsystem::LoadUSDFullCompactFromBuffer(const TArray<uint8>& Buffer,
     if (Result != 1 || !ParseHandle)
     {
         UE_LOG(LogTemp, Warning, TEXT("JUSYNC: LoadUSDFullCompactFromBuffer failed for '%s' (buffer=%d bytes, C_result=%d MeshCount=%llu CloudCount=%llu)"),
-            *Filename, Buffer.Num(), Result, (uint64)MeshCount, (uint64)CloudCount);
+            *Filename, static_cast<int32>(Size), Result, (uint64)MeshCount, (uint64)CloudCount);
         if (ParseHandle) FreeParsedUSD_C(ParseHandle);
         FreeUSDFullLayouts_C(MeshLayouts, MeshCount, CloudLayouts, CloudCount);
         return false;
@@ -2286,7 +2240,13 @@ bool UJUSYNCSubsystem::LoadUSDFullCompactFromBuffer(const TArray<uint8>& Buffer,
             dst.vertex_colors8 = Mesh.VertexColors.Num() > 0 ? reinterpret_cast<unsigned char*>(Mesh.VertexColors.GetData()) : nullptr;
         }
 
-        const int FillResult = FillUSDFullCompact_C(ParseHandle, FillMeshes, MeshCount, nullptr, 0);
+        // The Y-up fill writes UE's (x, z, -y) directly, so the remap loop below
+        // is skipped and the fill pass is the only write into the point/normal
+        // arrays.  Point clouds are unaffected by the flag.
+        const bool bYUp = CVarJusyncMeshConvertYUp.GetValueOnAnyThread() != 0;
+        const int FillResult = bYUp
+            ? FillUSDFullCompactYUp_C(ParseHandle, FillMeshes, MeshCount, nullptr, 0)
+            : FillUSDFullCompact_C(ParseHandle, FillMeshes, MeshCount, nullptr, 0);
         FMemory::Free(FillMeshes);
         if (FillResult != 1)
         {
@@ -2300,17 +2260,9 @@ bool UJUSYNCSubsystem::LoadUSDFullCompactFromBuffer(const TArray<uint8>& Buffer,
         {
             FJUSYNCCompactMeshData& Mesh = *OutMeshes[i];
 
-            if (CVarJusyncMeshConvertYUp.GetValueOnAnyThread() != 0)
+            if (bYUp)
             {
                 const bool bFlipWinding = CVarJusyncMeshFlipWinding.GetValueOnAnyThread() != 0;
-                for (FVector3f& P : Mesh.Points)
-                {
-                    P = FVector3f(P.X, P.Z, P.Y);
-                }
-                for (FVector3f& N : Mesh.Normals)
-                {
-                    N = FVector3f(N.X, N.Z, N.Y);
-                }
                 if (bFlipWinding)
                 {
                     for (int32 t = 0; t + 2 < Mesh.Triangles.Num(); t += 3)
@@ -2322,22 +2274,25 @@ bool UJUSYNCSubsystem::LoadUSDFullCompactFromBuffer(const TArray<uint8>& Buffer,
                 if (!LoggedMeshes.Contains(Mesh.ElementName))
                 {
                     LoggedMeshes.Add(Mesh.ElementName);
-                    UE_LOG(LogJUSYNC, Log, TEXT("Compact mesh '%s': mapped to UE (x,z,-y) like point clouds (middleware Y mirror undone), winding=%s"),
+                    UE_LOG(LogJUSYNC, Log, TEXT("Compact mesh '%s': filled in UE (x,z,-y) like point clouds, winding=%s"),
                         *Mesh.ElementName, bFlipWinding ? TEXT("flipped") : TEXT("kept"));
                 }
             }
 
-            for (int32 j = 0; j < Mesh.Normals.Num(); ++j)
+            if (CVarJusyncMeshNormalizeNormals.GetValueOnAnyThread() != 0)
             {
-                Mesh.Normals[j] = Mesh.Normals[j].GetSafeNormal();
-                if (Mesh.Normals[j].IsNearlyZero())
+                for (int32 j = 0; j < Mesh.Normals.Num(); ++j)
                 {
-                    Mesh.Normals[j] = FVector3f(0.0f, 0.0f, 1.0f);
+                    Mesh.Normals[j] = Mesh.Normals[j].GetSafeNormal();
+                    if (Mesh.Normals[j].IsNearlyZero())
+                    {
+                        Mesh.Normals[j] = FVector3f(0.0f, 0.0f, 1.0f);
+                    }
                 }
             }
             Mesh.bHasBakedColors = Mesh.VertexColors.Num() > 0;
 
-            if (Mesh.Points.Num() > 0)
+            if (Mesh.Points.Num() > 0 && CVarJusyncMeshHashLog.GetValueOnAnyThread() != 0)
             {
                 uint64 H = 1469598103934665603ull;
                 const uint8* Bytes = reinterpret_cast<const uint8*>(Mesh.Points.GetData());
@@ -2441,7 +2396,7 @@ FJUSYNCTextureData UJUSYNCSubsystem::CreateTextureFromBuffer(const TArray<uint8>
 {
     FJUSYNCTextureData Result;
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("JUSYNC Middleware not initialized"));
@@ -2473,7 +2428,7 @@ FJUSYNCTextureData UJUSYNCSubsystem::CreateTextureFromBuffer(const TArray<uint8>
 
 bool UJUSYNCSubsystem::WriteGradientLineAsPNG(const TArray<uint8>& Buffer, const FString& OutputPath)
 {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("JUSYNC Middleware not initialized"));
@@ -2500,7 +2455,7 @@ bool UJUSYNCSubsystem::WriteGradientLineAsPNG(const TArray<uint8>& Buffer, const
 
 bool UJUSYNCSubsystem::GetGradientLineAsPNGBuffer(const TArray<uint8>& Buffer, TArray<uint8>& OutPNGBuffer)
 {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("JUSYNC Middleware not initialized"));
@@ -2540,7 +2495,7 @@ bool UJUSYNCSubsystem::GetPNGDimensions(const TArray<uint8>& Buffer, int32& OutW
     OutHeight = 0;
     OutChannels = 0;
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("JUSYNC Middleware not initialized"));
@@ -2628,7 +2583,7 @@ bool UJUSYNCSubsystem::GetImageRowAsPNGBuffer(const TArray<uint8>& Buffer, int32
 {
     OutPNGBuffer.Empty();
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("JUSYNC Middleware not initialized"));
@@ -2958,28 +2913,6 @@ bool UJUSYNCSubsystem::UpdateRealtimeMeshFromJUSYNC_WithCompact(
             FJUSYNCMeshMorpher::IsMaterialMorphCapable(DebugMat) ? 1 : 0);
     }
 
-    RealtimeMesh::FRealtimeMeshStreamSet Streams;
-    bool bStreamsBuilt = false;
-    if (bMorphBlend)
-    {
-        bStreamsBuilt = JUSYNCBuildRealtimeMeshStreams(MeshData, Streams, &MorphPrev);
-        if (!bStreamsBuilt)
-        {
-            bMorphBlend = false;
-        }
-    }
-    if (!bStreamsBuilt)
-    {
-        if (PrebuiltStreams)
-        {
-            Streams = MoveTemp(*PrebuiltStreams);
-        }
-        else if (!JUSYNCBuildRealtimeMeshStreams(MeshData, Streams))
-        {
-            return false;
-        }
-    }
-
     URealtimeMeshSimple* RealtimeMesh = Cast<URealtimeMeshSimple>(RealtimeMeshComponent->GetRealtimeMesh());
     if (!RealtimeMesh)
     {
@@ -3019,19 +2952,99 @@ bool UJUSYNCSubsystem::UpdateRealtimeMeshFromJUSYNC_WithCompact(
         RealtimeMeshComponent->SetMaterial(0, ActiveMaterial);
     }
 
+    // In-place only when the topology signature is unchanged.
+    const FJUSYNCMeshTopologySignature NewSignature = JUSYNCComputeMeshTopologySignature(MeshData);
+    const FJUSYNCMeshTopologySignature* StoredSignature = MeshTopologySignatures.Find(RealtimeMeshComponent);
+    const bool bHadSignature = StoredSignature != nullptr && StoredSignature->IsValid();
+    const bool bTopologyStable = bHadSignature && (*StoredSignature == NewSignature);
+    const bool bSectionGroupExists = JUSYNCRealtimeMeshHasSectionGroup(RealtimeMesh, GroupKey);
+    const bool bTryInPlace =
+        bSectionGroupExists
+        && bTopologyStable
+        && CVarJusyncMeshInPlaceUpdates.GetValueOnGameThread() > 0;
+
+    if (bHadSignature && !bTopologyStable)
+    {
+        UE_LOG(LogJUSYNC, Log,
+            TEXT("[MeshTopology] '%s' changed: %s -> %s (full rebuild)"),
+            *MeshData.ElementName, *StoredSignature->ToString(), *NewSignature.ToString());
+    }
+    else if (bTopologyStable)
+    {
+        UE_LOG(LogJUSYNC, Verbose,
+            TEXT("[MeshTopology] '%s' stable: %s (%s)"),
+            *MeshData.ElementName, *NewSignature.ToString(),
+            bTryInPlace ? TEXT("in-place") : TEXT("full rebuild"));
+    }
+
+    bool bAppliedInPlace = false;
+    bool bStreamsBuilt = false;
+    RealtimeMesh::FRealtimeMeshStreamSet Streams;
+
+    if (bTryInPlace)
+    {
+        const TArray<FVector3f>* PrevForStreams = bMorphBlend ? &MorphPrev : nullptr;
+
+        RealtimeMesh->EditMeshInPlace(
+            GroupKey,
+            [&](RealtimeMesh::FRealtimeMeshStreamSet& ExistingStreams) -> TSet<FRealtimeMeshStreamKey>
+            {
+                TSet<FRealtimeMeshStreamKey> ChangedStreams;
+                bAppliedInPlace = JUSYNCUpdateRealtimeMeshStreamsInPlace(
+                    ExistingStreams, MeshData, PrevForStreams, ChangedStreams);
+                if (!bAppliedInPlace)
+                {
+                    ChangedStreams.Reset();
+                }
+                return ChangedStreams;
+            });
+
+        if (!bAppliedInPlace)
+        {
+            UE_LOG(LogJUSYNC, Warning,
+                TEXT("[MeshTopology] '%s' in-place update refused, falling back to full rebuild"),
+                *MeshData.ElementName);
+        }
+    }
+
+    if (!bAppliedInPlace)
+    {
+        if (bMorphBlend)
+        {
+            bStreamsBuilt = JUSYNCBuildRealtimeMeshStreams(MeshData, Streams, &MorphPrev);
+            if (!bStreamsBuilt)
+            {
+                bMorphBlend = false;
+            }
+        }
+        if (!bStreamsBuilt)
+        {
+            if (PrebuiltStreams)
+            {
+                Streams = MoveTemp(*PrebuiltStreams);
+            }
+            else if (!JUSYNCBuildRealtimeMeshStreams(MeshData, Streams))
+            {
+                return false;
+            }
+        }
+
+        if (bSectionGroupExists)
+        {
+            RealtimeMesh->UpdateSectionGroup(GroupKey, MoveTemp(Streams));
+        }
+        else
+        {
+            RealtimeMesh->CreateSectionGroup(GroupKey, MoveTemp(Streams));
+        }
+    }
+
+    MeshTopologySignatures.Add(RealtimeMeshComponent, NewSignature);
+
     if (MeshMorpher.IsValid())
     {
         MeshMorpher->Commit(RealtimeMeshComponent, MeshData, FPlatformTime::Seconds(),
                             bMorphBlend, MoveTemp(MorphPrev));
-    }
-
-    if (JUSYNCRealtimeMeshHasSectionGroup(RealtimeMesh, GroupKey))
-    {
-        RealtimeMesh->UpdateSectionGroup(GroupKey, MoveTemp(Streams));
-    }
-    else
-    {
-        RealtimeMesh->CreateSectionGroup(GroupKey, MoveTemp(Streams));
     }
 
     FRealtimeMeshSectionConfig SectionConfig(0);
@@ -3040,8 +3053,9 @@ bool UJUSYNCSubsystem::UpdateRealtimeMeshFromJUSYNC_WithCompact(
     RealtimeMesh->UpdateSectionConfig(SectionKey, SectionConfig, bEnableSpawnedMeshCollision);
     EnableSpawnedMeshCollision(RealtimeMeshComponent, RealtimeMesh);
 
-    UE_LOG(LogJUSYNC, Verbose, TEXT("JUSYNC PERF UpdateRealtimeMeshCompact '%s' %.3f ms"),
-        *MeshData.ElementName, (FPlatformTime::Seconds() - UpdateStart) * 1000.0);
+    UE_LOG(LogJUSYNC, Verbose, TEXT("JUSYNC PERF UpdateRealtimeMeshCompact '%s' %.3f ms (%s)"),
+        *MeshData.ElementName, (FPlatformTime::Seconds() - UpdateStart) * 1000.0,
+        bAppliedInPlace ? TEXT("in-place") : TEXT("full"));
     return true;
 }
 
@@ -3862,7 +3876,7 @@ bool UJUSYNCSubsystem::LoadPointCloudFromBuffer(const TArray<uint8>& Buffer, con
 
     OutPointCloudData.Empty();
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogTemp, Warning, TEXT("JUSYNC: LoadPointCloudFromBuffer called but middleware is not initialized"));
@@ -3958,7 +3972,7 @@ bool UJUSYNCSubsystem::LoadPointCloudFromBuffer(const TArray<uint8>& Buffer, con
 AActor* UJUSYNCSubsystem::SpawnLidarPointCloudAtLocation(const FJUSYNCPointCloudData& PointCloudData,
     FVector Location, FRotator Rotation, FVector Scale3D)
 {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!PointCloudData.IsValid())
     {
         UE_LOG(LogTemp, Warning, TEXT("JUSYNC: Cannot spawn point cloud - invalid data"));
@@ -4190,6 +4204,30 @@ void UJUSYNCSubsystem::BatchSpawnPointCloudsAtLocations_Async(
     });
 }
 
+static bool JUSYNCUploadTextureMip(UTexture2D* Texture, const uint8* Src, int64 NumBytes)
+{
+    if (!Texture || !Src || NumBytes <= 0)
+    {
+        return false;
+    }
+    if (!Texture->GetPlatformData() || Texture->GetPlatformData()->Mips.Num() == 0)
+    {
+        return false;
+    }
+
+    FTexture2DMipMap& Mip = Texture->GetPlatformData()->Mips[0];
+    void* TextureData_Ptr = Mip.BulkData.Lock(LOCK_READ_WRITE);
+    if (!TextureData_Ptr)
+    {
+        return false;
+    }
+
+    FMemory::Memcpy(TextureData_Ptr, Src, NumBytes);
+    Mip.BulkData.Unlock();
+    Texture->UpdateResource();
+    return true;
+}
+
 UTexture2D* UJUSYNCSubsystem::CreateUETextureFromJUSYNC(const FJUSYNCTextureData& TextureData)
 {
     if (!TextureData.IsValid())
@@ -4203,20 +4241,49 @@ UTexture2D* UJUSYNCSubsystem::CreateUETextureFromJUSYNC(const FJUSYNCTextureData
         return nullptr;
     }
 
-    if (NewTexture->GetPlatformData() && NewTexture->GetPlatformData()->Mips.Num() > 0)
-    {
-        FTexture2DMipMap& Mip = NewTexture->GetPlatformData()->Mips[0];
-        void* TextureData_Ptr = Mip.BulkData.Lock(LOCK_READ_WRITE);
+    JUSYNCUploadTextureMip(NewTexture, TextureData.Data.GetData(), TextureData.Data.Num());
+    return NewTexture;
+}
 
-        if (TextureData_Ptr)
-        {
-            FMemory::Memcpy(TextureData_Ptr, TextureData.Data.GetData(), TextureData.Data.Num());
-            Mip.BulkData.Unlock();
-            NewTexture->UpdateResource();
-        }
+UTexture2D* UJUSYNCSubsystem::CreateUETextureFromBuffer(const TArray<uint8>& Buffer)
+{
+#if WITH_ANARI_USD_MIDDLEWARE
+    if (!bIsInitialized.load() || Buffer.Num() == 0)
+    {
+        return nullptr;
     }
 
+    CTextureHandle* TextureHandle = CreateTextureHandle_C(Buffer.GetData(), Buffer.Num());
+    if (!TextureHandle)
+    {
+        return nullptr;
+    }
+
+    int32 Width = 0;
+    int32 Height = 0;
+    int32 Channels = 0;
+    const unsigned char* Pixels = nullptr;
+    size_t DataSize = 0;
+    if (!GetTextureHandleData_C(TextureHandle, &Width, &Height, &Channels, &Pixels, &DataSize) ||
+        !Pixels || DataSize == 0 || Width <= 0 || Height <= 0)
+    {
+        FreeTextureHandle_C(TextureHandle);
+        return nullptr;
+    }
+
+    UTexture2D* NewTexture = UTexture2D::CreateTransient(Width, Height, PF_R8G8B8A8);
+    if (NewTexture)
+    {
+        JUSYNCUploadTextureMip(NewTexture, Pixels, static_cast<int64>(DataSize));
+    }
+
+    UE_LOG(LogJUSYNC, Log, TEXT("Created texture directly: %dx%d (%d channels)"), Width, Height, Channels);
+    FreeTextureHandle_C(TextureHandle);
     return NewTexture;
+#else
+    UE_LOG(LogJUSYNC, Warning, TEXT("CreateUETextureFromBuffer called but middleware not available"));
+    return nullptr;
+#endif
 }
 
 void UJUSYNCSubsystem::PreloadCommonMaterials()
@@ -4802,7 +4869,9 @@ TArray<FVector> UJUSYNCBlueprintLibrary::GetSpawnPointLocations(const FString& T
     return SpawnLocations;
 }
 
-bool UJUSYNCSubsystem::ConnectToBroker(const FString& BrokerEndpoint, int32 TimeoutMs)
+bool UJUSYNCSubsystem::ConnectToBroker(const FString& BrokerEndpoint, int32 TimeoutMs,
+                                       const FString& Username, const FString& Password,
+                                       const FString& SessionId)
 {
     FScopeLock Lock(&MiddlewareMutex);
 
@@ -4810,7 +4879,7 @@ bool UJUSYNCSubsystem::ConnectToBroker(const FString& BrokerEndpoint, int32 Time
     UE_LOG(LogJUSYNC, Log, TEXT("Broker Endpoint: %s"), *BrokerEndpoint);
     UE_LOG(LogJUSYNC, Log, TEXT("Timeout: %d ms"), TimeoutMs);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("Cannot connect to broker - middleware not initialized"));
@@ -4820,15 +4889,22 @@ bool UJUSYNCSubsystem::ConnectToBroker(const FString& BrokerEndpoint, int32 Time
     FTCHARToUTF8 EndpointConverter(*BrokerEndpoint);
     const char* EndpointCStr = BrokerEndpoint.IsEmpty() ? "tcp://localhost:5556" : EndpointConverter.Get();
 
-    UE_LOG(LogJUSYNC, Log, TEXT("Calling ConnectToBroker_C..."));
-    int Result = ConnectToBroker_C(EndpointCStr, TimeoutMs);
+    FTCHARToUTF8 UsernameConverter(*Username);
+    FTCHARToUTF8 PasswordConverter(*Password);
+    FTCHARToUTF8 SessionConverter(*SessionId);
 
-    UE_LOG(LogJUSYNC, Log, TEXT("ConnectToBroker_C returned: %d"), Result);
+    UE_LOG(LogJUSYNC, Log, TEXT("Calling ConnectToBrokerEx_C (user '%s')..."), *Username);
+    int Result = ConnectToBrokerEx_C(EndpointCStr, TimeoutMs,
+                                     Username.IsEmpty() ? nullptr : UsernameConverter.Get(),
+                                     Password.IsEmpty() ? nullptr : PasswordConverter.Get(),
+                                     SessionId.IsEmpty() ? nullptr : SessionConverter.Get());
+
+    UE_LOG(LogJUSYNC, Log, TEXT("ConnectToBrokerEx_C returned: %d"), Result);
 
     if (Result == 1)
     {
         UE_LOG(LogJUSYNC, Log, TEXT("Connected to ANARI USD broker at %s"), *BrokerEndpoint);
-        UE_LOG(LogJUSYNC, Log, TEXT("DEALER socket connected through SSH tunnel"));
+        UE_LOG(LogJUSYNC, Log, TEXT("DEALER socket connected and authenticated (direct or SSH tunnel)"));
         UE_LOG(LogJUSYNC, Log, TEXT("Ready for synchronous file requests"));
 
         RegisterNotificationCallback_C(NotificationCallback_Static);
@@ -4844,8 +4920,9 @@ bool UJUSYNCSubsystem::ConnectToBroker(const FString& BrokerEndpoint, int32 Time
         UE_LOG(LogJUSYNC, Error, TEXT("Failed to connect to broker (Result: %d)"), Result);
         return false;
     }
-#endif
+#else
     return false;
+#endif
 }
 
 void UJUSYNCSubsystem::DisconnectFromBroker()
@@ -4854,7 +4931,7 @@ void UJUSYNCSubsystem::DisconnectFromBroker()
 
     UE_LOG(LogJUSYNC, Log, TEXT("Disconnecting from ANARI USD broker"));
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     DisconnectFromBroker_C();
     UE_LOG(LogJUSYNC, Log, TEXT("Disconnected from ANARI USD broker"));
 #endif
@@ -4864,7 +4941,7 @@ bool UJUSYNCSubsystem::IsBrokerConnected() const
 {
     FScopeLock Lock(&MiddlewareMutex);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         return false;
@@ -4875,8 +4952,9 @@ bool UJUSYNCSubsystem::IsBrokerConnected() const
 
     UE_LOG(LogJUSYNC, Log, TEXT("Broker connection status: %s"), bConnected ? TEXT("CONNECTED") : TEXT("DISCONNECTED"));
     return bConnected;
-#endif
+#else
     return false;
+#endif
 }
 
 bool UJUSYNCSubsystem::RequestFileList(int32 TargetRank, int32 TimeoutMs, TArray<FString>& OutFiles)
@@ -4886,7 +4964,7 @@ bool UJUSYNCSubsystem::RequestFileList(int32 TargetRank, int32 TimeoutMs, TArray
     UE_LOG(LogJUSYNC, Log, TEXT("Target Rank: %d"), TargetRank);
     UE_LOG(LogJUSYNC, Log, TEXT("Timeout: %d ms"), TimeoutMs);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("Cannot request file list - middleware not initialized"));
@@ -4972,7 +5050,7 @@ bool UJUSYNCSubsystem::RequestFileListWithSizes(int32 TargetRank, int32 TimeoutM
     UE_LOG(LogJUSYNC, Log, TEXT("Target Rank: %d"), TargetRank);
     UE_LOG(LogJUSYNC, Log, TEXT("Timeout: %d ms (adjusted from %d ms)"), AdjustedTimeoutMs, TimeoutMs);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("Cannot request file list - middleware not initialized"));
@@ -5036,7 +5114,7 @@ bool UJUSYNCSubsystem::RequestFileListWithSizesAndRanks(int32 TargetRank, int32 
     UE_LOG(LogJUSYNC, Log, TEXT("Target Rank: %d"), TargetRank);
     UE_LOG(LogJUSYNC, Log, TEXT("Timeout: %d ms"), AdjustedTimeoutMs);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("Cannot request file list - middleware not initialized"));
@@ -5115,7 +5193,7 @@ bool UJUSYNCSubsystem::RequestFile(const FString& Filename, int32 TargetRank, in
     UE_LOG(LogJUSYNC, Log, TEXT("Target Rank: %d"), TargetRank);
     UE_LOG(LogJUSYNC, Log, TEXT("Timeout: %d ms"), TimeoutMs);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("Cannot request file - middleware not initialized"));
@@ -5210,7 +5288,7 @@ bool UJUSYNCSubsystem::RequestFileSized(const FString& Filename, int32 TargetRan
         return false;
     }
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (bIsInitialized.load() && IsBrokerConnected() && ExpectedFileSize > 0)
     {
         const uint64 MAX_REASONABLE_FILE_SIZE = 100ULL * 1024 * 1024 * 1024;  // 100GB
@@ -5261,6 +5339,58 @@ bool UJUSYNCSubsystem::RequestFileSized(const FString& Filename, int32 TargetRan
     return RequestFile(Filename, TargetRank, TimeoutMs, OutData);
 }
 
+bool UJUSYNCSubsystem::RequestFileView(const FString& Filename, int32 TargetRank, int32 TimeoutMs,
+                                       FJUSYNCFileView& OutView, uint64 AbortHandle)
+{
+    OutView.Reset();
+
+    if (Filename.IsEmpty())
+    {
+        return false;
+    }
+
+#if WITH_ANARI_USD_MIDDLEWARE
+    if (!bIsInitialized.load() || !IsBrokerConnected())
+    {
+        UE_LOG(LogJUSYNC, Error, TEXT("Cannot request file view - middleware not initialized or broker not connected"));
+        return false;
+    }
+
+    FTCHARToUTF8 FilenameConverter(*Filename);
+    CFileView* Handle = RequestFileView_C(FilenameConverter.Get(), TargetRank, TimeoutMs,
+                                          static_cast<uint64_t>(AbortHandle));
+    if (!Handle)
+    {
+        if (AbortHandle != 0)
+        {
+            UE_LOG(LogJUSYNC, Verbose, TEXT("File view download of '%s' ended early (aborted/failed)"), *Filename);
+        }
+        else
+        {
+            UE_LOG(LogJUSYNC, Error, TEXT("File view download failed for '%s'"), *Filename);
+        }
+        return false;
+    }
+
+    size_t Size = 0;
+    const unsigned char* Data = GetFileViewData_C(Handle, &Size);
+    if (!Data || Size == 0)
+    {
+        FreeFileView_C(Handle);
+        UE_LOG(LogJUSYNC, Warning, TEXT("File view for '%s' is empty"), *Filename);
+        return false;
+    }
+
+    OutView = FJUSYNCFileView::Adopt(Handle, Data, static_cast<int64>(Size));
+    UE_LOG(LogJUSYNC, Log, TEXT("Retrieved file '%s' (%d bytes) from broker (%s)"),
+        *Filename, static_cast<int32>(Size), OutView.IsAliased() ? TEXT("aliased") : TEXT("assembled"));
+    return true;
+#else
+    UE_LOG(LogJUSYNC, Warning, TEXT("Cannot request file view - middleware not available"));
+    return false;
+#endif
+}
+
 bool UJUSYNCSubsystem::RequestFilesParallel(const TArray<FString>& Filenames, const TArray<int32>& TargetRanks, int32 TimeoutMs, TArray<FJUSYNCFileData>& OutFiles)
 {
 
@@ -5278,7 +5408,7 @@ bool UJUSYNCSubsystem::RequestFilesParallel(const TArray<FString>& Filenames, co
 
     UE_LOG(LogJUSYNC, Log, TEXT("Requesting %d files in parallel from broker"), Filenames.Num());
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("Cannot request files - middleware not initialized"));
@@ -5455,7 +5585,7 @@ bool UJUSYNCSubsystem::RequestFrame(int32 FrameNumber, int32 TargetRank, int32 T
     UE_LOG(LogJUSYNC, Log, TEXT("Target Rank: %d"), TargetRank);
     UE_LOG(LogJUSYNC, Log, TEXT("Timeout: %d ms"), TimeoutMs);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("Cannot request frame - middleware not initialized"));
@@ -5521,7 +5651,7 @@ bool UJUSYNCSubsystem::RequestWorkerStatus(int32 TargetRank, int32 TimeoutMs, TA
     UE_LOG(LogJUSYNC, Log, TEXT("Target Rank: %d"), TargetRank);
     UE_LOG(LogJUSYNC, Log, TEXT("Timeout: %d ms"), TimeoutMs);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("Cannot request worker status - middleware not initialized"));
@@ -5549,8 +5679,9 @@ bool UJUSYNCSubsystem::RequestWorkerStatus(int32 TargetRank, int32 TimeoutMs, TA
         OutWorkerStatus.Empty();
         return false;
     }
-#endif
+#else
     return false;
+#endif
 }
 
 bool UJUSYNCSubsystem::RequestWorkerCount(int32 TimeoutMs, int32& OutWorkerCount)
@@ -5559,7 +5690,7 @@ bool UJUSYNCSubsystem::RequestWorkerCount(int32 TimeoutMs, int32& OutWorkerCount
     UE_LOG(LogJUSYNC, Log, TEXT("Requesting worker count from broker"));
     UE_LOG(LogJUSYNC, Log, TEXT("Timeout: %d ms"), TimeoutMs);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("Cannot request worker count - middleware not initialized"));
@@ -5587,8 +5718,9 @@ bool UJUSYNCSubsystem::RequestWorkerCount(int32 TimeoutMs, int32& OutWorkerCount
     }
 
     return bResult == 1;
-#endif
+#else
     return false;
+#endif
 }
 
 bool UJUSYNCSubsystem::RequestTotalWorkerCount(int32 TimeoutMs, int32& OutTotalCount)
@@ -5597,7 +5729,7 @@ bool UJUSYNCSubsystem::RequestTotalWorkerCount(int32 TimeoutMs, int32& OutTotalC
     UE_LOG(LogJUSYNC, Log, TEXT("Requesting total worker count (including rank 0)"));
     UE_LOG(LogJUSYNC, Log, TEXT("Timeout: %d ms"), TimeoutMs);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("Cannot request total worker count - middleware not initialized"));
@@ -5625,8 +5757,9 @@ bool UJUSYNCSubsystem::RequestTotalWorkerCount(int32 TimeoutMs, int32& OutTotalC
     }
 
     return Result == 1;
-#endif
+#else
     return false;
+#endif
 }
 
 bool UJUSYNCSubsystem::RequestWorkerCountExcludingRank0(int32 TimeoutMs, int32& OutWorkerCount)
@@ -5635,7 +5768,7 @@ bool UJUSYNCSubsystem::RequestWorkerCountExcludingRank0(int32 TimeoutMs, int32& 
     UE_LOG(LogJUSYNC, Log, TEXT("Requesting worker count (excluding rank 0)"));
     UE_LOG(LogJUSYNC, Log, TEXT("Timeout: %d ms"), TimeoutMs);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     if (!bIsInitialized.load())
     {
         UE_LOG(LogJUSYNC, Error, TEXT("Cannot request worker count - middleware not initialized"));
@@ -5663,8 +5796,9 @@ bool UJUSYNCSubsystem::RequestWorkerCountExcludingRank0(int32 TimeoutMs, int32& 
     }
 
     return Result == 1;
-#endif
+#else
     return false;
+#endif
 }
 
 void UJUSYNCSubsystem::CreateMaterialFromTexture_Async(UTexture2D* Texture, URealtimeMeshComponent* TargetComponent)

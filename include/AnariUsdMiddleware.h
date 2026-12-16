@@ -102,7 +102,11 @@ public:
     void shutdown();
     bool isConnected() const;
 
-    bool connectToBroker(const char* brokerEndpoint, int timeoutMs = 5000);
+    // nullptr credentials fall back to JUSYNC_USERNAME / JUSYNC_PASSWORD /
+    // JUSYNC_SESSION_ID env vars; an empty session id is auto-generated.
+    bool connectToBroker(const char* brokerEndpoint, int timeoutMs = 5000,
+                         const char* username = nullptr, const char* password = nullptr,
+                         const char* sessionId = nullptr);
     void disconnectFromBroker();
     bool isBrokerConnected() const;
 

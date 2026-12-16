@@ -80,6 +80,18 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Connection")
     FString BrokerEndpoint;
 
+    // Empty values fall back to JUSYNC_USERNAME / JUSYNC_PASSWORD /
+    // JUSYNC_SESSION_ID env vars; SessionId auto-generates per run.
+    // Password is the broker's per-run password from its startup banner.
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Connection")
+    FString Username;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Connection")
+    FString Password;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Connection")
+    FString SessionId;
+
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Connection")
     int32 RequestTimeoutMs;
 
@@ -333,6 +345,38 @@ public:
         meta = (ClampMin = "0", ClampMax = "4", EditCondition = "bEnablePathlines", EditConditionHides))
     float PathlineEmissiveStrength;
 
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Pathlines",
+        meta = (ClampMin = "0.0", ClampMax = "4.0", EditCondition = "bEnablePathlines", EditConditionHides))
+    float PathlineFlowSpeed;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Pathlines",
+        meta = (ClampMin = "0.0", ClampMax = "24.0", EditCondition = "bEnablePathlines", EditConditionHides))
+    float PathlineFlowStrength;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Pathlines",
+        meta = (ClampMin = "0.5", ClampMax = "12.0", EditCondition = "bEnablePathlines", EditConditionHides))
+    float PathlineFlowSharpness;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Pathlines",
+        meta = (ClampMin = "1", ClampMax = "16", EditCondition = "bEnablePathlines", EditConditionHides))
+    int32 PathlineSegmentSubdiv;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Pathlines",
+        meta = (ClampMin = "0.0", ClampMax = "8.0", EditCondition = "bEnablePathlines", EditConditionHides))
+    float PathlineCometArrowWidth;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Pathlines",
+        meta = (ClampMin = "0.02", ClampMax = "0.5", EditCondition = "bEnablePathlines", EditConditionHides))
+    float PathlineCometArrowSpan;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner",
+        meta = (ClampMin = "0.0", ClampMax = "5.0"))
+    float ElementSpawnRevealSeconds;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner",
+        meta = (ClampMin = "0.005", ClampMax = "1.0"))
+    float ElementSpawnRevealScale;
+
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Points")
     bool bPointCloudsVisible;
 
@@ -401,7 +445,7 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Playback")
     bool bEnableSampleCache;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Playback", meta = (EditCondition = "bEnableSampleCache", EditConditionHides, ClampMin = "1", ClampMax = "64"))
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Playback", meta = (EditCondition = "bEnableSampleCache", EditConditionHides, ClampMin = "1", ClampMax = "512"))
     int32 SampleCacheSize;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "JUSYNC|Spawner|Playback", meta = (EditCondition = "bEnableSampleCache", EditConditionHides, ClampMin = "16"))
@@ -508,6 +552,9 @@ public:
 
     UFUNCTION(BlueprintCallable, Category = "JUSYNC|Spawner|Playback")
     void SetPlaybackPosition(float NewPosition);
+
+    UFUNCTION(BlueprintCallable, Category = "JUSYNC|Spawner|Playback")
+    void SetPlaybackScrubbing(bool bScrubbing);
 
     UFUNCTION(BlueprintCallable, Category = "JUSYNC|Spawner|Playback")
     void PlaybackPreviousSample();
@@ -702,6 +749,18 @@ private:
     TMap<AActor*, FRecolorMeshEntry> GradientPendingMeshes;
     TMap<AActor*, FRecolorMeshEntry> HiddenPendingMeshUpdates;
 
+    struct FMeshSpawnReveal
+    {
+        TWeakObjectPtr<AActor> Actor;
+        FVector TargetScale = FVector::OneVector;
+        FVector WrittenScale = FVector::OneVector;
+        double StartSeconds = 0.0;
+        bool bHasWritten = false;
+    };
+    TArray<FMeshSpawnReveal> MeshSpawnReveals;
+    void BeginMeshSpawnReveal(AActor* Actor);
+    void TickMeshSpawnReveals();
+
     TMap<FString, TWeakObjectPtr<UTexture2D>> MeshTextureCache;
     TWeakObjectPtr<UTexture2D> ActiveMeshTexture;
     std::atomic<bool> bMeshTextureLoading;
@@ -738,6 +797,10 @@ private:
     UPROPERTY(Transient)
     TObjectPtr<class UMaterialParameterCollection> PathlineGlowCollection;
     float LastPathlineGlow = -1.0f;
+    // Each pushed array set feeds this; it decays every tick so the ribbons
+    // brighten while the stream is busy and settle when it idles.
+    float PathlinePulseEnergy = 0.0f;
+    double LastPathlinePulseTime = 0.0;
     bool bPathlineGlowMissingWarned = false;
     TMap<FString, float> PendingDeletedFiles;
     TMap<FString, FString> PCElementToFilename;
@@ -787,12 +850,17 @@ private:
         uint64 HashHi = 0;
     };
     TMap<FString, TArray<FJUSYNCSampleCacheEntry>> SampleCache;
-    TMap<FString, FJUSYNCSampleCacheEntry> PendingLiveSamples;
+    // Multi-map: one sender burst can deliver many samples for the same element key
+    // while playback is active, and a plain TMap kept only the last one.
+    TMultiMap<FString, FJUSYNCSampleCacheEntry> PendingLiveSamples;
     TMap<FString, FString> SampleCacheLiveFilename;
     int64 SampleCacheBytes = 0;
     int64 SampleCacheEntryCount = 0;
     uint64 NextSampleCacheSerial = 0;
     uint64 NextPlaybackSampleId = 0;
+    // Sample ids are derived from the sender time (see CacheParsedSample), so an
+    // id sorts like its timestep. This map only records the time for ids that came
+    // from somewhere else (sender frame id).
     TMap<uint64, double> SampleTimeById;
 
     double NewestCachedSampleTime = -1.0;
@@ -806,12 +874,55 @@ private:
     UPROPERTY(Transient)
     TMap<FString, TObjectPtr<UNiagaraComponent>> PathlineComponents;
 
+    // Trail vertices are baked into world space because the emitter simulates in
+    // world space (so component-space positions would land at the world origin).
+    // A change to the cloud actor transform therefore needs a re-bake, so keep the
+    // cloud-local source positions and the transform they were baked with.
+    TMap<FString, TSharedPtr<FJUSYNCPathlineArrays, ESPMode::ThreadSafe>> PathlinePushedArrays;
+    TMap<FString, TArray<FVector>> PathlineLocalPositions;
+    TMap<FString, FTransform> PathlinePushedTransform;
+
+    // Fixed particle pool per element. The emitter reads the arrays in Particle
+    // Update, so the only thing that needs a respawn is the pool growing; ordinary
+    // array changes are uploaded in place and the ribbon follows every frame.
+    TMap<FString, int32> PathlinePoolSizes;
+
+    // Scratch buffers for padding an array up to the pool size. Reused so a push
+    // does not allocate.
+    TArray<FVector> PathlinePadPositions;
+    TArray<float> PathlinePadLinkOrders;
+    TArray<float> PathlinePadWidths;
+    TArray<FLinearColor> PathlinePadColors;
+    TArray<float> PathlinePadScalars;
+
+    // Newest trail arrays waiting for the next push. Several rebuilds can finish
+    // between ticks; only the newest per element is pushed, which is one upload
+    // per element per frame.
+    TMap<FString, TSharedPtr<FJUSYNCPathlineArrays, ESPMode::ThreadSafe>> PathlinePendingArrays;
+
+    void PushStreamlineArrays(UNiagaraComponent* Component,
+        const FJUSYNCPathlineArrays& Arrays, int32& InOutPoolSize);
+
+    /** Re-bake pushed trail vertices when their cloud actor transform moved. */
+    void RefreshPathlineTransforms();
+
+    /** False when the pathline worker was busy; see PendingPathlineSampleId. */
+    bool PushPathlinesForSample(uint64 SampleId);
+
+    uint64 PendingPathlineSampleId = TNumericLimits<uint64>::Max();
+
+    void RetryPendingPathlineSample();
+
     bool bPathlineSystemWarned = false;
 
     uint64 LiveSampleId = 0;
     uint64 LastClosedLiveSampleId = 0;
     bool bLiveSampleFrameClosed = true;
     uint64 PlaybackAnchorSampleId = 0;
+    // True once ApplyCachedSample has actually put a sample on screen. Lets a
+    // scrub event that lands inside the current sample become a no-op instead of
+    // re-enqueueing the cloud (the rebuild storm that made scrubbing stutter).
+    bool bPlaybackSampleApplied = false;
     bool bApplyingCachedSample = false;
 
     uint64 ResolveLiveSampleId(uint64 SenderTimestamp);
@@ -845,6 +956,19 @@ private:
     void ClearSampleCache();
     void FlushPendingLiveSamples();
     void ApplyCachedSample(float NormalizedPosition);
+    int32 ResolvePlaybackMorphMs() const;
+    void ApplyPlaybackMorphWindow(int32 WindowMs, bool bAllowCloudMorph = true);
+    int32 PlaybackMorphWindowMs = 0;
+    bool bPlaybackCloudMorphApplied = true;
+    bool bPlaybackScrubbing = false;
+
+    // Applying a scrub sample costs several milliseconds on the game thread (the
+    // cached payload is copied and converted to lidar points). A drag can request
+    // a new sample every frame, so coalesce requests and apply the newest one at
+    // most every 45 ms while the thumb is held.
+    float PendingScrubPosition = -1.0f;
+    double LastScrubApplySeconds = 0.0;
+    void ApplyPendingScrubPosition();
     int32 GetMaxSampleCacheCount() const;
     void GetSampleTimeline(TArray<uint64>& OutSampleIds) const;
     double LookupSampleTime(uint64 InSampleId) const;
@@ -868,6 +992,19 @@ private:
         TArray<TUniquePtr<RealtimeMesh::FRealtimeMeshStreamSet>> PrebuiltStreams;
     };
     TArray<FDeferredSpawnEntry> DeferredSpawns;
+
+    // Seek queue: one heavy mesh stream update per tick
+    // (jusync.Playback.MeshAppliesPerTick).
+    struct FPendingSampleMeshEntry
+    {
+        FJUSYNCCompactMeshRef Mesh;
+        FString Filename;
+        FString LogicalKey;
+        int32 Rank = 0;
+    };
+    TArray<FPendingSampleMeshEntry> PendingSampleMeshes;
+    TSet<AActor*> PendingSampleKeptActors;
+    void ProcessPendingSampleMeshes();
 
     struct FJUSYNCGradientDeferredMeshEntry
     {

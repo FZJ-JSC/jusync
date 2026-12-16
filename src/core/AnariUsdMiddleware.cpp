@@ -872,11 +872,13 @@ bool AnariUsdMiddleware::GetCachedGradientTexture(std::vector<uint8_t>& outData,
     return pImpl->GetCachedGradientTexture(outData, outWidth, outHeight);
 }
 
-bool AnariUsdMiddleware::connectToBroker(const char* brokerEndpoint, int timeoutMs) {
+bool AnariUsdMiddleware::connectToBroker(const char* brokerEndpoint, int timeoutMs,
+                                         const char* username, const char* password,
+                                         const char* sessionId) {
     if (!pImpl->anariUsdClient) {
         pImpl->anariUsdClient = std::make_shared<AnariUsdClient>();
     }
-    return pImpl->anariUsdClient->connect(brokerEndpoint, timeoutMs);
+    return pImpl->anariUsdClient->connect(brokerEndpoint, timeoutMs, username, password, sessionId);
 }
 
 void AnariUsdMiddleware::disconnectFromBroker() {

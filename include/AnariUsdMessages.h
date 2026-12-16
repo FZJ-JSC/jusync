@@ -36,6 +36,10 @@ using anari_usd_protocol::ZmqFileNotification;
 using anari_usd_protocol::ZmqWorkerReady;
 using anari_usd_protocol::ZmqBrokerAck;
 using anari_usd_protocol::ZmqSceneUpdate;
+using anari_usd_protocol::ZmqAuthInit;
+using anari_usd_protocol::ZmqAuthChallenge;
+using anari_usd_protocol::ZmqAuthResponse;
+using anari_usd_protocol::ZmqAuthResult;
 
 namespace MessageUtils = anari_usd_protocol::MessageUtils;
 

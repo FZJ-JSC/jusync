@@ -198,13 +198,20 @@ void StopReceiving_C() {
 
 
 int ConnectToBroker_C(const char* broker_endpoint, int timeout_ms) {
+    return ConnectToBrokerEx_C(broker_endpoint, timeout_ms, nullptr, nullptr, nullptr);
+}
+
+int ConnectToBrokerEx_C(const char* broker_endpoint, int timeout_ms,
+                        const char* username, const char* password,
+                        const char* session_id) {
     if (!g_middleware) {
         return 0;
     }
 
     try {
         std::string endpoint = broker_endpoint ? broker_endpoint : "tcp://localhost:5556";
-        return g_middleware->connectToBroker(endpoint.c_str(), timeout_ms) ? 1 : 0;
+        return g_middleware->connectToBroker(endpoint.c_str(), timeout_ms,
+                                             username, password, session_id) ? 1 : 0;
     } catch (...) {
         return 0;
     }

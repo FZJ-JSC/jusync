@@ -1,9 +1,10 @@
-﻿#include "JUSYNCFileSpawnerActor.h"
+#include "JUSYNCFileSpawnerActor.h"
 #include <atomic>
 #include "JUSYNCSubsystem.h"
 #include "RawGeo/JUSYNCRawGeoCurves.h"
 #include "JUSYNCPointCloudSpawner.h"
 #include "JUSYNCBenchmarkTiming.h"
+#include "Debug/JUSYNCStallLog.h"
 #include "Platform/JUSYNCVideoMemory.h"
 #include "JUSYNCUSDLoader.h"
 #include "EngineUtils.h"
@@ -34,6 +35,12 @@ int RequestFile_C(const char* filename, int32_t target_rank, unsigned char** out
 void FreeBuffer_C(unsigned char* buffer);
 }
 #endif
+
+// Scrubbing is a cursor-following gesture: the user wants the cloud to sit under
+// the thumb, not to chase it. Starting the per-point morph to retarget a blend
+// that only lasts a fraction of a frame costs ~12 ms on the game thread, so a
+// scrub applies the cached sample directly (see ApplyPlaybackMorphWindow with a
+// negative window) and the cloud lands under the cursor the same frame.
 
 static bool JUSYNCRequestFileToString(const FString& Filename, int32 Rank, FString& OutBody)
 {
@@ -88,6 +95,20 @@ static TAutoConsoleVariable<int32> CVarJusyncCollapseVariants(
     TEXT("_s<k>) streams and freeze part of a cloud."),
     ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarJusyncPlaybackMeshAppliesPerTick(
+    TEXT("jusync.Playback.MeshAppliesPerTick"), 1,
+    TEXT("Maximum number of per-sample mesh stream updates applied per tick when\n")
+    TEXT("stepping through cached samples (1 keeps the game thread responsive)."),
+    ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarJusyncPlaybackCloudMorph(
+    TEXT("jusync.Morph.PlaybackCloudMorph"), 0,
+    TEXT("Blend the point cloud between playback samples (1) or swap it instantly (0).\n")
+    TEXT("The cloud morph writes every displayed point on the game thread and dirties\n")
+    TEXT("every octree node, which freezes multi-million-point datasets for seconds;\n")
+    TEXT("the mesh keeps its cheap material blend either way."),
+    ECVF_Default);
+
 static TAutoConsoleVariable<int32> CVarJusyncPathlineMaxTracks(
     TEXT("jusync.Pathlines.MaxTracks"), 0,
     TEXT("Overrides PathlineMaxTracks on every spawner when > 0."),
@@ -113,11 +134,11 @@ static TAutoConsoleVariable<float> CVarJusyncPathlineRadius(
     ECVF_Default);
 
 static TAutoConsoleVariable<float> CVarJusyncPathlineGlow(
-    TEXT("jusync.Pathlines.Glow"), 0.1f,
-    TEXT("Emissive strength of the pathline ribbons: 0 keeps them matte and\n")
-    TEXT("scene-lit only, 20+ makes them bloom. Ribbons are one shared\n")
-    TEXT("material, so the value is applied to MPC_Jusync.PathlineGlow and\n")
-    TEXT("every trail picks it up. The in-game GLOW slider drives this."),
+    TEXT("jusync.Pathlines.Glow"), 1.0f,
+    TEXT("Emissive strength of the pathline ribbons: 0 keeps them invisible, 1\n")
+    TEXT("draws the plain hue, 2+ blooms. Ribbons are one shared material, so the\n")
+    TEXT("value is applied to MPC_Jusync.PathlineGlow and every trail picks it up.\n")
+    TEXT("The in-game GLOW slider drives this."),
     ECVF_Default);
 
 static TAutoConsoleVariable<int32> CVarJusyncPathlineTubeSides(
@@ -285,7 +306,7 @@ int64 AJUSYNCFileSpawnerActor::GetSampleCacheBudgetBytes() const
 
 int32 AJUSYNCFileSpawnerActor::GetSampleCacheCountCap() const
 {
-    const int32 StaticCap = FMath::Clamp(SampleCacheSize, 1, 64);
+    const int32 StaticCap = FMath::Clamp(SampleCacheSize, 1, 512);
     if (!bDynamicCacheBudget || DynamicSampleCacheBytes <= 0)
     {
         return StaticCap;
@@ -525,6 +546,9 @@ AJUSYNCFileSpawnerActor::AJUSYNCFileSpawnerActor()
     BrokerEndpoint = TEXT("tcp://localhost:5556");
     RequestTimeoutMs = 5000;
     BandwidthBytesPerSecond = 10737418240.0f;
+    // 1000 keeps the 911-byte clip .usda sidecars out: they carry no geometry,
+    // and queueing them makes the initial pipeline churn through 120 failed
+    // downloads (twice, with retries) before the real .geo payloads land.
     MinimumFileSizeBytes = 1000;
     bFilterUSDOnly = true;
     bClipsOnly = true;
@@ -555,7 +579,7 @@ AJUSYNCFileSpawnerActor::AJUSYNCFileSpawnerActor()
     LiveUpdatePollInterval = 20.0f;
     bAutoRefreshMeshes = true;
     LastCommitCompleteTime = 0.0;
-    CommitCompleteCooldownSeconds = 0.15f;
+    CommitCompleteCooldownSeconds = 0.02f;
     bSceneDiffInFlight = false;
     bCommitDiffPending = false;
     bInitialSpawnDone = false;
@@ -566,7 +590,7 @@ AJUSYNCFileSpawnerActor::AJUSYNCFileSpawnerActor()
     CloudSteps = 4;  // 0 = legacy instant swap
     CloudBlendMs = 0;
     CloudMaxBlendMs = 200;
-    bCloudFixedSize = true;
+    bCloudFixedSize = false;
     CloudScreenSizePct = 2.7f;
 
     bEnableBenchmarking = true;
@@ -608,6 +632,14 @@ AJUSYNCFileSpawnerActor::AJUSYNCFileSpawnerActor()
     PathlineColorMax = 1.0f;
     PathlineFlatColor = FLinearColor::White;
     PathlineEmissiveStrength = 0.05f;
+    PathlineFlowSpeed = 0.15f;
+    PathlineFlowStrength = 6.0f;
+    PathlineFlowSharpness = 3.5f;
+    PathlineSegmentSubdiv = 6;
+    PathlineCometArrowWidth = 3.0f;
+    PathlineCometArrowSpan = 0.10f;
+    ElementSpawnRevealSeconds = 0.45f;
+    ElementSpawnRevealScale = 0.15f;
     PathlineSelectionSeed = 1337;
     PathlinePendingTimeoutSeconds = 2.0f;
     PathlineMaterial = nullptr;
@@ -616,14 +648,14 @@ AJUSYNCFileSpawnerActor::AJUSYNCFileSpawnerActor()
     PathlineVisibleTracks = 0;
     PathlineDroppedSamples = 0;
     PathlineIgnoredSamples = 0;
-    PointCloudSize = 0.1f;
+    PointCloudSize = 1.0f;
     bPointCloudsVisible = true;
     bPointCloudHueFilterEnabled = false;
     PointCloudHue = 0.0f;
     PointCloudHueTolerance = 30.0f;
     PointShape = EJUSYNCPointShape::Square;
     PointOrientation = EJUSYNCPointOrientation::FacingCamera;
-    PointScaling = EJUSYNCPointScaling::FixedScreenSize;
+    PointScaling = EJUSYNCPointScaling::PerNodeAdaptive;
     PointSizeBias = 0.012f;
     GapFillingStrength = 0.0f;
     PointCloudPoolSize = 16;
@@ -662,8 +694,10 @@ AJUSYNCFileSpawnerActor::AJUSYNCFileSpawnerActor()
     bCachePointClouds = true;
 
     bEnableSampleCache = true;
-    SampleCacheSize = 8;
-    SampleCacheMaxMB = 512;
+    // A sender burst (ParaView time series) delivers far more than 8 samples; the
+    // old cap silently evicted most of the series before it could be scrubbed.
+    SampleCacheSize = 256;
+    SampleCacheMaxMB = 2048;
     bPauseLiveApplyDuringPlayback = true;
     PlaybackPosition = 1.0f;
     CachedSampleCount = 0;
@@ -1085,8 +1119,12 @@ void AJUSYNCFileSpawnerActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 void AJUSYNCFileSpawnerActor::Tick(float DeltaSeconds)
 {
+    JUSYNC_STALL_SCOPE("Spawner.Tick");
     Super::Tick(DeltaSeconds);
 
+    ApplyPendingScrubPosition();
+    ProcessPendingSampleMeshes();
+    RetryPendingPathlineSample();
     EnsurePathlineGlow();
     SyncPathlineManager();
     SweepPendingDeletedFiles();
@@ -1118,6 +1156,14 @@ void AJUSYNCFileSpawnerActor::Tick(float DeltaSeconds)
     if (bInitialSpawnDone)
     {
         FlushHiddenMeshUpdates();
+        TickMeshSpawnReveals();
+
+        UJUSYNCSubsystem* RevealSubsystem = UJUSYNCBlueprintLibrary::GetJUSYNCSubsystem();
+        if (FJUSYNCPointCloudSpawner* RevealPCSpawner =
+                RevealSubsystem ? RevealSubsystem->GetPointCloudSpawner() : nullptr)
+        {
+            RevealPCSpawner->SetSpawnReveal(ElementSpawnRevealSeconds, ElementSpawnRevealScale);
+        }
     }
 
     if (bCommitDiffPending && bInitialSpawnDone && !bSceneDiffInFlight &&
@@ -1145,8 +1191,12 @@ FJUSYNCPathlineSettings AJUSYNCFileSpawnerActor::BuildPathlineSettings() const
     Settings.bEnabled = bEnablePathlines;
     Settings.MaxTracks = FMath::Max(1, PathlineMaxTracks);
     Settings.HistorySamples = FMath::Max(2, PathlineHistorySamples);
-    Settings.RetentionSamples = FMath::Max(Settings.HistorySamples,
-        FMath::Max(64, PathlineHistorySamples * 8));
+    // Retention is the ingest window and must not follow HistorySamples: the
+    // manager serves a deeper or shallower display window straight from the nodes
+    // it already holds, so changing the trail life only re-emits the arrays
+    // instead of dropping every track and replaying the sample cache. MaxNodes
+    // still caps the total, so the extra depth costs nothing when tracks are wide.
+    Settings.RetentionSamples = FMath::Max(Settings.HistorySamples, 2048);
     Settings.MaxNodes = FMath::Max(0, PathlineMaxNodes);
     if (const int32 TrackCap = CVarJusyncPathlineMaxTracks.GetValueOnGameThread(); TrackCap > 0)
     {
@@ -1182,6 +1232,12 @@ FJUSYNCPathlineSettings AJUSYNCFileSpawnerActor::BuildPathlineSettings() const
     Settings.ColorMin = FMath::Min(PathlineColorMin, PathlineColorMax);
     Settings.ColorMax = FMath::Max(PathlineColorMin, PathlineColorMax);
     Settings.FlatColor = PathlineFlatColor;
+    Settings.FlowSpeed = FMath::Max(0.0f, PathlineFlowSpeed);
+    Settings.FlowStrength = FMath::Max(0.0f, PathlineFlowStrength);
+    Settings.FlowSharpness = FMath::Max(0.5f, PathlineFlowSharpness);
+    Settings.SegmentSubdiv = FMath::Clamp(PathlineSegmentSubdiv, 1, 16);
+    Settings.CometArrowWidth = FMath::Max(0.0f, PathlineCometArrowWidth);
+    Settings.CometArrowSpan = FMath::Clamp(PathlineCometArrowSpan, 0.02f, 0.5f);
     Settings.SelectionSeed = static_cast<uint64>(FMath::Max(0, PathlineSelectionSeed));
     Settings.Material = PathlineMaterial;
     return Settings;
@@ -1195,34 +1251,107 @@ namespace
 	const FName GStreamlineColors(TEXT("User.Colors"));
 	const FName GStreamlineScalars(TEXT("User.Scalars"));
 	const FName GStreamlineSpawnCount(TEXT("User.SpawnCount"));
+}
 
-	void PushStreamlineArrays(UNiagaraComponent* Component, const FJUSYNCPathlineArrays& Arrays)
+void AJUSYNCFileSpawnerActor::PushStreamlineArrays(UNiagaraComponent* Component,
+	const FJUSYNCPathlineArrays& Arrays, int32& InOutPoolSize)
+{
+	if (!Component)
 	{
-		const FTransform ComponentToWorld = Component->GetComponentTransform();
-		FBox LocalBounds(ForceInit);
-		for (const FVector& Position : Arrays.Positions)
+		return;
+	}
+
+	// The emitter simulates in world space (bLocalSpace is off), so positions
+	// must be world space. The fixed bounds, however, are component space.
+	const FTransform ComponentToWorld = Component->GetComponentTransform();
+	FBox LocalBounds(ForceInit);
+	for (const FVector& Position : Arrays.Positions)
+	{
+		LocalBounds += ComponentToWorld.InverseTransformPositionNoScale(Position);
+	}
+	if (LocalBounds.IsValid)
+	{
+		const double Extent = LocalBounds.GetExtent().GetMax();
+		Component->SetSystemFixedBounds(
+			LocalBounds.ExpandBy(FMath::Max(1.0, Extent * 0.1)));
+	}
+
+	const int32 Count = Arrays.Num();
+
+	// The particles now sample User.Positions in Particle Update, so the arrays can
+	// be replaced at any time without respawning: the ribbons follow the head on the
+	// same frame the cloud does. Only a bigger pool needs a burst, because the
+	// particle count is fixed at spawn.
+	bool bRespawn = false;
+	if (Count > InOutPoolSize)
+	{
+		// 25% headroom: growing for every few hundred extra vertices restarted all ribbons mid-load.
+		InOutPoolSize = FMath::Max(Count + 4096, FMath::CeilToInt(Count * 1.25f));
+		bRespawn = true;
+	}
+	const int32 Pool = FMath::Max(InOutPoolSize, 1);
+	// Record the high-water mark even for an empty window, so the first real push
+	// after it does not have to respawn the system.
+	InOutPoolSize = Pool;
+
+	// Pad up to the pool size. Unused entries get the last position, a link order
+	// past the live range, zero width and a transparent colour, so they add no
+	// geometry and do not thicken the tip.
+	const TArray<FVector>* PositionPtr = &Arrays.Positions;
+	const TArray<float>* LinkOrderPtr = &Arrays.LinkOrders;
+	const TArray<float>* WidthPtr = &Arrays.Widths;
+	const TArray<FLinearColor>* ColorPtr = &Arrays.Colors;
+	const TArray<float>* ScalarPtr = &Arrays.Scalars;
+
+	if (Count < Pool)
+	{
+		const FVector PadPosition = Count > 0 ? Arrays.Positions.Last() : FVector::ZeroVector;
+		const float PadLinkOrder = Count > 0 ? Arrays.LinkOrders.Last() : 0.0f;
+
+		PathlinePadPositions.SetNumUninitialized(Pool);
+		PathlinePadLinkOrders.SetNumUninitialized(Pool);
+		PathlinePadWidths.SetNumUninitialized(Pool);
+		PathlinePadColors.SetNumUninitialized(Pool);
+		PathlinePadScalars.SetNumUninitialized(Pool);
+
+		for (int32 Index = 0; Index < Count; ++Index)
 		{
-			LocalBounds += ComponentToWorld.InverseTransformPositionNoScale(Position);
+			PathlinePadPositions[Index] = Arrays.Positions[Index];
+			PathlinePadLinkOrders[Index] = Arrays.LinkOrders[Index];
+			PathlinePadWidths[Index] = Arrays.Widths[Index];
+			PathlinePadColors[Index] = Arrays.Colors[Index];
+			PathlinePadScalars[Index] = Arrays.Scalars[Index];
 		}
-		if (LocalBounds.IsValid)
+		for (int32 Index = Count; Index < Pool; ++Index)
 		{
-			const double Extent = LocalBounds.GetExtent().GetMax();
-			Component->SetSystemFixedBounds(
-				LocalBounds.ExpandBy(FMath::Max(1.0, Extent * 0.1)));
+			PathlinePadPositions[Index] = PadPosition;
+			PathlinePadLinkOrders[Index] = PadLinkOrder + static_cast<float>(Index - Count + 1);
+			PathlinePadWidths[Index] = 0.0f;
+			PathlinePadColors[Index] = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
+			PathlinePadScalars[Index] = 0.0f;
 		}
 
-		UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayPosition(
-			Component, GStreamlinePositions, Arrays.Positions);
-		UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayFloat(
-			Component, GStreamlineLinkOrders, Arrays.LinkOrders);
-		UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayFloat(
-			Component, GStreamlineWidths, Arrays.Widths);
-		UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayFloat(
-			Component, GStreamlineScalars, Arrays.Scalars);
-		UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayColor(
-			Component, GStreamlineColors, Arrays.Colors);
+		PositionPtr = &PathlinePadPositions;
+		LinkOrderPtr = &PathlinePadLinkOrders;
+		WidthPtr = &PathlinePadWidths;
+		ColorPtr = &PathlinePadColors;
+		ScalarPtr = &PathlinePadScalars;
+	}
 
-		Component->SetVariableInt(GStreamlineSpawnCount, Arrays.Num());
+	UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayPosition(
+		Component, GStreamlinePositions, *PositionPtr);
+	UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayFloat(
+		Component, GStreamlineLinkOrders, *LinkOrderPtr);
+	UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayFloat(
+		Component, GStreamlineWidths, *WidthPtr);
+	UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayFloat(
+		Component, GStreamlineScalars, *ScalarPtr);
+	UNiagaraDataInterfaceArrayFunctionLibrary::SetNiagaraArrayColor(
+		Component, GStreamlineColors, *ColorPtr);
+
+	if (bRespawn || !Component->IsActive())
+	{
+		Component->SetVariableInt(GStreamlineSpawnCount, Pool);
 		Component->ReinitializeSystem();
 		Component->Activate(false);
 	}
@@ -1239,6 +1368,11 @@ void AJUSYNCFileSpawnerActor::DestroyPathlineComponent(const FString& ElementNam
 		}
 		PathlineComponents.Remove(ElementName);
 	}
+	PathlinePushedArrays.Remove(ElementName);
+	PathlineLocalPositions.Remove(ElementName);
+	PathlinePushedTransform.Remove(ElementName);
+	PathlinePendingArrays.Remove(ElementName);
+	PathlinePoolSizes.Remove(ElementName);
 }
 
 void AJUSYNCFileSpawnerActor::DestroyAllPathlineComponents()
@@ -1252,11 +1386,22 @@ void AJUSYNCFileSpawnerActor::DestroyAllPathlineComponents()
 		}
 	}
 	PathlineComponents.Empty();
+	PathlinePushedArrays.Empty();
+	PathlineLocalPositions.Empty();
+	PathlinePushedTransform.Empty();
+	PathlinePendingArrays.Empty();
+	PathlinePoolSizes.Empty();
 }
 
 void AJUSYNCFileSpawnerActor::EnsurePathlineGlow()
 {
-    const float Glow = CVarJusyncPathlineGlow.GetValueOnGameThread();
+    const double Now = FPlatformTime::Seconds();
+    const double Delta = LastPathlinePulseTime > 0.0 ? Now - LastPathlinePulseTime : 0.0;
+    LastPathlinePulseTime = Now;
+    PathlinePulseEnergy *= FMath::Exp(-static_cast<float>(Delta) * 2.5f);
+
+    const float Glow = CVarJusyncPathlineGlow.GetValueOnGameThread() *
+        (1.0f + 0.9f * PathlinePulseEnergy);
     if (FMath::IsNearlyEqual(Glow, LastPathlineGlow, 1e-4f))
     {
         return;
@@ -1295,6 +1440,28 @@ void AJUSYNCFileSpawnerActor::SyncPathlineComponents()
 	TArray<FJUSYNCPathlineManager::FCompletedArrays> Completed;
 	PathlineManager->DrainArrays(Completed);
 
+	// The manager can finish several rebuilds between ticks. Keep only the newest
+	// arrays per element and push them once, so a drag never restarts the ribbons
+	// more than once per element per frame.
+	for (FJUSYNCPathlineManager::FCompletedArrays& Result : Completed)
+	{
+		PathlinePendingArrays.Add(Result.ElementName, MoveTemp(Result.Arrays));
+	}
+	Completed.Reset();
+
+	if (PathlinePendingArrays.Num() > 0)
+	{
+		for (TPair<FString, TSharedPtr<FJUSYNCPathlineArrays, ESPMode::ThreadSafe>>& Pair
+			: PathlinePendingArrays)
+		{
+			FJUSYNCPathlineManager::FCompletedArrays Result;
+			Result.ElementName = Pair.Key;
+			Result.Arrays = Pair.Value;
+			Completed.Add(MoveTemp(Result));
+		}
+		PathlinePendingArrays.Reset();
+	}
+
 	UNiagaraSystem* System = PathlineNiagaraSystem.LoadSynchronous();
 	if (!System && !bPathlineSystemWarned)
 	{
@@ -1307,23 +1474,34 @@ void AJUSYNCFileSpawnerActor::SyncPathlineComponents()
 		}
 	}
 
-	const TSet<FString> LiveElements(PathlineManager->GetElementKeys());
+	// A busy read means the ingest worker holds the state lock: keep the current
+	// components instead of treating a stale key list as "element removed".
+	TArray<FString> LiveKeys;
+	const bool bLiveKnown = PathlineManager->TryGetElementKeys(LiveKeys);
+	const TSet<FString> LiveElements(LiveKeys);
 	for (auto It = PathlineComponents.CreateIterator(); It; ++It)
 	{
+		const FString ElementName = It.Key();
 		UNiagaraComponent* Component = It.Value().Get();
-		if (!Component || !LiveElements.Contains(It.Key()))
+		if (!Component || (bLiveKnown && !LiveElements.Contains(ElementName)))
 		{
 			if (Component)
 			{
 				Component->Deactivate();
 				Component->DestroyComponent();
 			}
+			PathlinePushedArrays.Remove(ElementName);
+			PathlineLocalPositions.Remove(ElementName);
+			PathlinePushedTransform.Remove(ElementName);
+			PathlinePendingArrays.Remove(ElementName);
+			PathlinePoolSizes.Remove(ElementName);
 			It.RemoveCurrent();
 		}
 	}
 
 	if (Completed.Num() == 0)
 	{
+		RefreshPathlineTransforms();
 		return;
 	}
 
@@ -1350,6 +1528,8 @@ void AJUSYNCFileSpawnerActor::SyncPathlineComponents()
 			Component->SetAsset(System);
 			Component->SetAllowScalability(false);
 			Component->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			// Raster-only; see DefaultEngine.ini.
+			Component->SetVisibleInRayTracing(false);
 			Component->bAutoActivate = false;
 			Component->SetupAttachment(GetRootComponent());
 			AddInstanceComponent(Component);
@@ -1375,7 +1555,17 @@ void AJUSYNCFileSpawnerActor::SyncPathlineComponents()
 
 		if (Result.Arrays->Num() == 0)
 		{
-			Component->Deactivate();
+			// Push an empty window instead of deactivating. A deactivated system is
+			// restarted (ReinitializeSystem) by the next push, so every scrub step
+			// that landed on an empty sample restarted the whole trail; padding the
+			// existing pool with transparent entries keeps the system alive and
+			// costs one array upload.
+			PushStreamlineArrays(Component, *Result.Arrays,
+				PathlinePoolSizes.FindOrAdd(Result.ElementName));
+			PathlinePushedArrays.Remove(Result.ElementName);
+			PathlineLocalPositions.Remove(Result.ElementName);
+			PathlinePushedTransform.Remove(Result.ElementName);
+			PathlinePendingArrays.Remove(Result.ElementName);
 			continue;
 		}
 		if (!System)
@@ -1383,13 +1573,125 @@ void AJUSYNCFileSpawnerActor::SyncPathlineComponents()
 			continue;
 		}
 
+		// Keep the cloud-local source positions so the trail can be re-baked when the
+		// cloud actor transform changes between samples (fit refit, silhouette lock).
+		PathlineLocalPositions.Add(Result.ElementName, Result.Arrays->Positions);
+
+		// The emitter simulates in world space, so the arrays have to be baked to
+		// world coordinates here. Pushing component-space positions would place the
+		// ribbons at the world origin instead of at the cloud.
 		for (FVector& Position : Result.Arrays->Positions)
 		{
 			Position = CloudTransform.TransformPosition(Position);
 		}
 
-		PushStreamlineArrays(Component, *Result.Arrays);
+		PushStreamlineArrays(Component, *Result.Arrays,
+			PathlinePoolSizes.FindOrAdd(Result.ElementName));
+		PathlinePushedArrays.Add(Result.ElementName, Result.Arrays);
+		PathlinePushedTransform.Add(Result.ElementName, CloudTransform);
+		PathlinePulseEnergy = 1.0f;
 	}
+
+	RefreshPathlineTransforms();
+}
+
+void AJUSYNCFileSpawnerActor::RefreshPathlineTransforms()
+{
+	if (!bEnablePathlines || PathlinePushedArrays.Num() == 0)
+	{
+		return;
+	}
+
+	// Arrays are sampled in Particle Update, so a transform change only needs an
+	// in-place re-upload - no respawn and no rate cap. This runs after the pending
+	// arrays were pushed, and those already recorded the current transform, so an
+	// element is never pushed twice in the same frame.
+	UJUSYNCSubsystem* Subsystem = UJUSYNCBlueprintLibrary::GetJUSYNCSubsystem();
+	FJUSYNCPointCloudSpawner* PCSpawner = Subsystem ? Subsystem->GetPointCloudSpawner() : nullptr;
+	if (!PCSpawner)
+	{
+		return;
+	}
+
+	for (auto It = PathlinePushedArrays.CreateIterator(); It; ++It)
+	{
+		const FString ElementName = It.Key();
+		UNiagaraComponent* Component = PathlineComponents.FindRef(ElementName).Get();
+		const TArray<FVector>* Local = PathlineLocalPositions.Find(ElementName);
+		const FTransform* Pushed = PathlinePushedTransform.Find(ElementName);
+		TSharedPtr<FJUSYNCPathlineArrays, ESPMode::ThreadSafe> Arrays = It.Value();
+
+		if (!Component || !Local || !Pushed || !Arrays.IsValid())
+		{
+			PathlineLocalPositions.Remove(ElementName);
+			PathlinePushedTransform.Remove(ElementName);
+			PathlinePendingArrays.Remove(ElementName);
+			It.RemoveCurrent();
+			continue;
+		}
+
+		const AActor* ElementActor = PCSpawner->FindActorByElementKey(ElementName);
+		if (!ElementActor)
+		{
+			continue;
+		}
+
+		const FTransform CloudTransform = ElementActor->GetActorTransform();
+		if (CloudTransform.Equals(*Pushed, 0.01))
+		{
+			continue;
+		}
+
+		if (Arrays->Positions.Num() != Local->Num())
+		{
+			Arrays->Positions.SetNum(Local->Num());
+		}
+		for (int32 Index = 0; Index < Local->Num(); ++Index)
+		{
+			Arrays->Positions[Index] = CloudTransform.TransformPosition((*Local)[Index]);
+		}
+
+		Component->SetWorldLocation(CloudTransform.GetLocation());
+		Component->SetWorldScale3D(FVector::OneVector);
+		PushStreamlineArrays(Component, *Arrays,
+			PathlinePoolSizes.FindOrAdd(ElementName));
+		PathlinePushedTransform.Add(ElementName, CloudTransform);
+	}
+}
+
+bool AJUSYNCFileSpawnerActor::PushPathlinesForSample(uint64 SampleId)
+{
+	JUSYNC_STALL_SCOPE("PushPathlines");
+	if (!bEnablePathlines || !PathlineManager)
+	{
+		return true;
+	}
+
+	TArray<FString> Elements;
+	if (!PathlineManager->TryGetElementKeys(Elements))
+	{
+		return false;
+	}
+	for (const FString& ElementName : Elements)
+	{
+		FJUSYNCPathlineArrays Arrays;
+		int32 VisibleTracks = 0;
+		const FJUSYNCPathlineManager::EBuildResult Result =
+			PathlineManager->TryBuildArrays(ElementName, SampleId, Arrays, VisibleTracks);
+		if (Result == FJUSYNCPathlineManager::EBuildResult::Busy)
+		{
+			return false;
+		}
+		if (Result == FJUSYNCPathlineManager::EBuildResult::Empty)
+		{
+			continue;
+		}
+		PathlinePendingArrays.Add(ElementName,
+			MakeShared<FJUSYNCPathlineArrays, ESPMode::ThreadSafe>(MoveTemp(Arrays)));
+	}
+
+	SyncPathlineComponents();
+	return true;
 }
 
 UMaterialInterface* AJUSYNCFileSpawnerActor::CreateEmissiveVertexColorMaterial()
@@ -1424,6 +1726,7 @@ UMaterialInterface* AJUSYNCFileSpawnerActor::CreateEmissiveVertexColorMaterial()
 
 void AJUSYNCFileSpawnerActor::SyncPathlineManager()
 {
+    JUSYNC_STALL_SCOPE("SyncPathlines");
     if (!PathlineManager)
     {
         PathlineManager = MakeShared<FJUSYNCPathlineManager>();
@@ -1443,7 +1746,7 @@ void AJUSYNCFileSpawnerActor::SyncPathlineManager()
         }
         UE_LOG(LogTemp, Display, TEXT("[Spawner] Pathline material: %s"),
             PathlineMaterial ? *PathlineMaterial->GetName()
-                             : TEXT("none â€” trails keep the default material and lose vertex colours"));
+                             : TEXT("none — trails keep the default material and lose vertex colours"));
     }
 
     if (TrailEmissiveExpression)
@@ -1688,6 +1991,7 @@ void AJUSYNCFileSpawnerActor::ClearSpawnedActors()
     FileHashHi.Empty();
     GradientPendingMeshes.Empty();
     HiddenPendingMeshUpdates.Empty();
+    MeshSpawnReveals.Reset();
     GradientDeferredMeshes.Empty();
     GradientDeferredReplacementActors.Empty();
     GetWorldTimerManager().ClearTimer(GradientDeferredTimerHandle);
@@ -1846,12 +2150,12 @@ void AJUSYNCFileSpawnerActor::RefitSpawnedActorsToVolume()
     {
         if (FJUSYNCPointCloudSpawner* Spawner = Subsystem->GetPointCloudSpawner())
         {
-            Spawner->SetSpawnScale(S.X);
-            if (bCenterInVolume)
-            {
-                Spawner->SetSpawnLocation(Loc);
-            }
             RefittedPCs = Spawner->GetActiveActorCount();
+
+            // The clouds have to use the exact same box, scale and location as the
+            // meshes, or the two families separate by (own centre - basis centre).
+            Spawner->SetSpawnScale(S.X);
+            Spawner->SetSpawnLocation(Loc);
             Spawner->ReapplyTransformToAllActors();
         }
     }
@@ -1891,12 +2195,12 @@ void AJUSYNCFileSpawnerActor::ConnectToBroker()
         return;
     }
 
-    bool bConnected = Subsystem->ConnectToBroker(BrokerEndpoint, 5000);
+    bool bConnected = Subsystem->ConnectToBroker(BrokerEndpoint, 5000, Username, Password, SessionId);
     if (!bConnected)
     {
-        UE_LOG(LogTemp, Display, TEXT("JUSYNC Spawner: failed to connect to broker at %s"), *BrokerEndpoint);
+        UE_LOG(LogTemp, Display, TEXT("JUSYNC Spawner: failed to connect to broker at %s (check username/password)"), *BrokerEndpoint);
         CurrentState = EJUSYNCSpawnerState::Error;
-        OnError.Broadcast(TEXT("Failed to connect to broker"));
+        OnError.Broadcast(TEXT("Failed to connect to broker - check endpoint, username and password"));
         return;
     }
 
@@ -2015,7 +2319,7 @@ void AJUSYNCFileSpawnerActor::OnFileListReceived_Internal(const TArray<FString>&
         if (InitialFileListRetryCount < MaxInitialFileListRetries)
         {
             ++InitialFileListRetryCount;
-            UE_LOG(LogTemp, Display, TEXT("JUSYNC Spawner: file list %s (retry %d/%d in 3s) â€” broker may still be prepping scene"),
+            UE_LOG(LogTemp, Display, TEXT("JUSYNC Spawner: file list %s (retry %d/%d in 3s) — broker may still be prepping scene"),
                    bSuccess ? TEXT("empty") : TEXT("request failed"), InitialFileListRetryCount, MaxInitialFileListRetries);
             CurrentState = EJUSYNCSpawnerState::FetchingList;
             GetWorldTimerManager().SetTimer(
@@ -2145,6 +2449,7 @@ void AJUSYNCFileSpawnerActor::PipelineDownloadNext(UJUSYNCSubsystem* Subsystem)
 
 void AJUSYNCFileSpawnerActor::LoadFileThroughPipeline(const FString& Filename, int32 Rank, int64 Size, uint64 HashLo, uint64 HashHi, int32 FileIndex, bool bIsInitial, uint64 SampleId)
 {
+    JUSYNC_STALL_SCOPE("LoadFilePipeline");
     if (bIsCancelled || Filename.IsEmpty())
     {
         PipelineActive = FMath::Max(0, PipelineActive - 1);
@@ -2290,7 +2595,7 @@ void AJUSYNCFileSpawnerActor::LoadFileThroughPipeline(const FString& Filename, i
 
     TWeakObjectPtr<UJUSYNCSubsystem> WeakSubsystem = Subsystem;
     TWeakObjectPtr<AJUSYNCFileSpawnerActor> WeakThis = this;
-    TUniquePtr<TArray<uint8>> FileData = MakeUnique<TArray<uint8>>();
+    TUniquePtr<FJUSYNCFileView> FileView = MakeUnique<FJUSYNCFileView>();
     const int32 DynamicTimeout = CalculateDynamicTimeout(Size);
     const uint64 ExpectedSize = static_cast<uint64>(FMath::Max<int64>(0, Size));
 
@@ -2306,7 +2611,7 @@ void AJUSYNCFileSpawnerActor::LoadFileThroughPipeline(const FString& Filename, i
     }
 #endif
 
-    AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [WeakSubsystem, WeakThis, Filename, Rank, Size, HashLo, HashHi, FileIndex, bIsInitial, SampleId, DynamicTimeout, ExpectedSize, AbortHandle, FileData = MoveTemp(FileData)]() mutable
+    AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [WeakSubsystem, WeakThis, Filename, Rank, Size, HashLo, HashHi, FileIndex, bIsInitial, SampleId, DynamicTimeout, ExpectedSize, AbortHandle, FileView = MoveTemp(FileView)]() mutable
     {
         if (!WeakSubsystem.IsValid() || !WeakThis.IsValid())
         {
@@ -2319,10 +2624,10 @@ void AJUSYNCFileSpawnerActor::LoadFileThroughPipeline(const FString& Filename, i
             return;
         }
 
-        bool bSuccess = WeakSubsystem->RequestFileSized(Filename, Rank, DynamicTimeout, *FileData, ExpectedSize, AbortHandle);
+        bool bSuccess = WeakSubsystem->RequestFileView(Filename, Rank, DynamicTimeout, *FileView, AbortHandle);
 
         FFunctionGraphTask::CreateAndDispatchWhenReady(
-            [WeakThis, Filename, Rank, Size, HashLo, HashHi, FileIndex, bIsInitial, SampleId, AbortHandle, FileData = MoveTemp(FileData), bSuccess]() mutable
+            [WeakThis, Filename, Rank, Size, HashLo, HashHi, FileIndex, bIsInitial, SampleId, AbortHandle, FileView = MoveTemp(FileView), bSuccess]() mutable
             {
                 if (!WeakThis.IsValid()) return;
                 AJUSYNCFileSpawnerActor* Self = WeakThis.Get();
@@ -2340,7 +2645,7 @@ void AJUSYNCFileSpawnerActor::LoadFileThroughPipeline(const FString& Filename, i
 #endif
                 }
 
-                if (!bSuccess || !FileData || FileData->Num() == 0)
+                if (!bSuccess || !FileView || !FileView->IsValid())
                 {
                     UE_LOG(LogTemp, Display, TEXT("JUSYNC Spawner: [DOWNLOAD FAILED] '%s' (rank %d)"), *Filename, Rank);
                     if (bIsInitial && !Self->bInitialSpawnDone)
@@ -2406,11 +2711,11 @@ void AJUSYNCFileSpawnerActor::LoadFileThroughPipeline(const FString& Filename, i
                 }
 
                 const uint64 Generation = (Self->ChangeTracker && !bIsInitial) ? Self->ChangeTracker->GetGeneration(Filename) : 0;
-                TArray<uint8> Buffer = MoveTemp(*FileData);
+                FJUSYNCFileView ParsedView = MoveTemp(*FileView);
 
                 FJUSYNCUSDLoader::ParseAsync(
                     UJUSYNCBlueprintLibrary::GetJUSYNCSubsystem(),
-                    MoveTemp(Buffer),
+                    MoveTemp(ParsedView),
                     Filename,
                     MoveTemp(ParseLUT),
                     ParseLUTVersion,
@@ -2448,6 +2753,7 @@ void AJUSYNCFileSpawnerActor::LoadFileThroughPipeline(const FString& Filename, i
 
 void AJUSYNCFileSpawnerActor::ApplyParsedFileData(FJUSYNCParsedFileResult&& Result)
 {
+    JUSYNC_STALL_SCOPE("ApplyParsed");
     const double ApplyStart = FPlatformTime::Seconds();
 
     if (bIsCancelled)
@@ -2531,6 +2837,7 @@ void AJUSYNCFileSpawnerActor::ApplyParsedFileData(FJUSYNCParsedFileResult&& Resu
         (Result.CompactMeshes.Num() > 0 || Result.Meshes.Num() > 0 || Result.CompactPointClouds.Num() > 0) &&
         !(Result.CompactPointClouds.Num() > 0 && !bCachePointClouds))
     {
+        JUSYNC_STALL_SCOPE("MeshCacheStore");
         MeshCache->Store(Filename, Result.HashLo, Result.HashHi, Result.Size, Result.LUTVersion, Result.CompactMeshes, Result.CompactPointClouds, &Result.PrebuiltStreams);
     }
 
@@ -2657,6 +2964,7 @@ void AJUSYNCFileSpawnerActor::ApplyParsedFileData(FJUSYNCParsedFileResult&& Resu
 
                         FVector PCLoc = GetNextSpawnLocation();
                         float PCScale = bUseUniformScaling ? SpawnScale.X : 1.0f;
+                        FVector LastFitScale = FVector::ZeroVector;
                         if (bFitToVolume && FitVolume)
                         {
                             for (const FJUSYNCPointCloudRef& PC : Result.CompactPointClouds)
@@ -2666,14 +2974,43 @@ void AJUSYNCFileSpawnerActor::ApplyParsedFileData(FJUSYNCParsedFileResult&& Resu
                                     AccumulateFitBounds(FBox(PC->BoundingBoxMin, PC->BoundingBoxMax));
                                 }
                             }
-                            const FVector FitScale = ComputeFitScale(FitUnionBounds);
+                            // Same box as SpawnOrUpdateMesh, otherwise the cloud is
+                            // mapped around a different centre and drifts off the meshes.
+                            const FBox& FitBasis = FitUnionBounds;
+                            const FVector FitScale = ComputeFitScale(FitBasis);
                             if (!FitScale.IsZero())
                             {
+                                LastFitScale = FitScale;
                                 PCScale = FitScale.X;
                                 if (bCenterInVolume)
                                 {
-                                    PCLoc = ComputeFitLocation(FitUnionBounds, FitScale);
+                                    PCLoc = ComputeFitLocation(FitBasis, FitScale);
                                 }
+                            }
+                        }
+                        if (const IConsoleVariable* FitDbgCVar =
+                                IConsoleManager::Get().FindConsoleVariable(TEXT("jusync.Debug.Fit"));
+                            FitDbgCVar && FitDbgCVar->GetInt() != 0)
+                        {
+                            // [FitDbg] What the dispatch decided, once a second.
+                            static double LastDispatchDbgSeconds = 0.0;
+                            const double NowDbg = FPlatformTime::Seconds();
+                            if (NowDbg - LastDispatchDbgSeconds >= 1.0)
+                            {
+                                LastDispatchDbgSeconds = NowDbg;
+                                const FVector BoxExtent = FitVolume ? FitVolume->GetScaledBoxExtent() : FVector::ZeroVector;
+                                const FVector UnionSize = FitUnionBounds.GetSize();
+                                const FTransform VolumeXf = FitVolume ? FitVolume->GetComponentTransform() : FTransform::Identity;
+                                const FVector VolumeScale = VolumeXf.GetScale3D();
+                                UE_LOG(LogTemp, Display,
+                                    TEXT("[FitDbg] dispatch spawner=%p fit=%d boxExtent=(%.1f,%.1f,%.1f) boxScale=(%.3f,%.3f,%.3f) ")
+                                    TEXT("union=(%.1f,%.1f,%.1f) fitScale=(%.3f,%.3f,%.3f) pcScale=%.3f cfgSpawnScale=(%.2f,%.2f,%.2f) pcs=%d"),
+                                    Spawner, bFitToVolume ? 1 : 0, BoxExtent.X, BoxExtent.Y, BoxExtent.Z,
+                                    VolumeScale.X, VolumeScale.Y, VolumeScale.Z,
+                                    UnionSize.X, UnionSize.Y, UnionSize.Z,
+                                    LastFitScale.X, LastFitScale.Y, LastFitScale.Z, PCScale,
+                                    SpawnScale.X, SpawnScale.Y, SpawnScale.Z,
+                                    Result.CompactPointClouds.Num());
                             }
                         }
                         Spawner->SetSpawnLocation(PCLoc);
@@ -2724,7 +3061,7 @@ void AJUSYNCFileSpawnerActor::ApplyParsedFileData(FJUSYNCParsedFileResult&& Resu
         }
         else
         {
-            UE_LOG(LogTemp, Warning, TEXT("[LiveUpdate] Parse returned no data for: '%s' â€” keeping existing actors"), *Filename);
+            UE_LOG(LogTemp, Warning, TEXT("[LiveUpdate] Parse returned no data for: '%s' — keeping existing actors"), *Filename);
         }
     }
     else if (!bIsInitial)
@@ -2924,6 +3261,7 @@ void AJUSYNCFileSpawnerActor::ClearSampleCache()
     PlaybackPosition = 1.0f;
     bSamplePlaybackActive = false;
     bApplyingCachedSample = false;
+    ApplyPlaybackMorphWindow(0);
 
     UJUSYNCSubsystem* Subsystem = UJUSYNCBlueprintLibrary::GetJUSYNCSubsystem();
     if (FJUSYNCPointCloudSpawner* PCSpawner = Subsystem ? Subsystem->GetPointCloudSpawner() : nullptr)
@@ -2973,7 +3311,7 @@ void AJUSYNCFileSpawnerActor::ApplyPointCloudDisplaySettings(bool bRecalculateNo
 
     ApplyPointCloudSettingsToSpawner(PCSpawner);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     PCSpawner->ApplySizingToActiveActors();
 
     if (bRecalculateNormals)
@@ -3341,53 +3679,63 @@ bool AJUSYNCFileSpawnerActor::ConsumeSenderLoopDetectedIfRecent(float MaxAgeSeco
 
 uint64 AJUSYNCFileSpawnerActor::CacheParsedSample(const FJUSYNCParsedFileResult& Result, bool bIsInitial)
 {
+    JUSYNC_STALL_SCOPE("CacheSample");
     if (!Result.bParsed)
     {
         return 0;
     }
 
     uint64 EffectiveSampleId = Result.SampleId;
-    if (EffectiveSampleId == 0)
-    {
-        if (bIsInitial || !bInitialSpawnDone)
-        {
-            EffectiveSampleId = 1;
-            NextPlaybackSampleId = FMath::Max(NextPlaybackSampleId, static_cast<uint64>(1));
-        }
-        else
-        {
-            EffectiveSampleId = ++NextPlaybackSampleId;
-        }
-    }
-    else
+    double EffectiveSampleTime = -1.0;
+    if (EffectiveSampleId != 0)
     {
         NextPlaybackSampleId = FMath::Max(NextPlaybackSampleId, EffectiveSampleId);
     }
-
-    if (!bEnableSampleCache)
+    // Per-file time wins over the sender timestamp: one CommitComplete can carry a
+    // whole time series, and every file in that frame shares its timestamp.
+    for (const FJUSYNCPointCloudRef& PC : Result.CompactPointClouds)
     {
-        return EffectiveSampleId;
-    }
-
-    double EffectiveSampleTime = -1.0;
-    if (const double* SentTime = SampleTimeById.Find(EffectiveSampleId))
-    {
-        EffectiveSampleTime = *SentTime;
-    }
-    if (EffectiveSampleTime < 0.0)
-    {
-        for (const FJUSYNCPointCloudRef& PC : Result.CompactPointClouds)
+        if (PC && PC->Time >= 0.0)
         {
-            if (PC && PC->Time >= 0.0)
-            {
-                EffectiveSampleTime = PC->Time;
-                break;
-            }
+            EffectiveSampleTime = PC->Time;
+            break;
         }
     }
     if (EffectiveSampleTime < 0.0)
     {
         EffectiveSampleTime = JUSYNCTimeFromFilename(Result.Filename);
+    }
+    if (EffectiveSampleTime < 0.0 && EffectiveSampleId != 0)
+    {
+        if (const double* SentTime = SampleTimeById.Find(EffectiveSampleId))
+        {
+            EffectiveSampleTime = *SentTime;
+        }
+    }
+
+    // The id has to *sort* like the timestep it belongs to, because playback and
+    // the pathline builder both cut history with `SampleId <= cutoff`. Ids handed
+    // out in arrival order break that: a late frame gets a higher id than a newer
+    // one, so ribbons cut the wrong nodes and playback walks the series backwards.
+    // Deriving the id from the time makes id order == time order by construction,
+    // and folds every file of one timestep (same time) onto one id for free.
+    if (EffectiveSampleTime >= 0.0)
+    {
+        const int64 TimeKey = FMath::RoundToInt64(EffectiveSampleTime * 1.0e6);
+        if (TimeKey >= 0)
+        {
+            EffectiveSampleId = static_cast<uint64>(TimeKey) + 1;
+        }
+    }
+    if (EffectiveSampleId == 0)
+    {
+        EffectiveSampleId = ++NextPlaybackSampleId;
+    }
+    NextPlaybackSampleId = FMath::Max(NextPlaybackSampleId, EffectiveSampleId);
+
+    if (!bEnableSampleCache)
+    {
+        return EffectiveSampleId;
     }
 
     const int32 Rank = FMath::Max(Result.Rank, 0);
@@ -3468,6 +3816,7 @@ uint64 AJUSYNCFileSpawnerActor::CacheParsedSample(const FJUSYNCParsedFileResult&
 void AJUSYNCFileSpawnerActor::IngestPathlineSample(
     const FJUSYNCParsedFileResult& Result, uint64 EffectiveSampleId)
 {
+    JUSYNC_STALL_SCOPE("IngestPathlines");
     if (!bEnablePathlines || !PathlineManager || !Result.bParsed)
     {
         return;
@@ -3511,7 +3860,7 @@ void AJUSYNCFileSpawnerActor::FlushPendingLiveSamples()
         return;
     }
 
-    TMap<FString, FJUSYNCSampleCacheEntry> Pending = MoveTemp(PendingLiveSamples);
+    TMultiMap<FString, FJUSYNCSampleCacheEntry> Pending = MoveTemp(PendingLiveSamples);
     PendingLiveSamples.Empty();
 
     for (TPair<FString, FJUSYNCSampleCacheEntry>& Pair : Pending)
@@ -3519,6 +3868,110 @@ void AJUSYNCFileSpawnerActor::FlushPendingLiveSamples()
         SampleCacheLiveFilename.Add(Pair.Key, Pair.Value.Filename);
         AddSampleCacheEntry(Pair.Key, MoveTemp(Pair.Value));
     }
+}
+
+int32 AJUSYNCFileSpawnerActor::ResolvePlaybackMorphMs() const
+{
+    // 0 on CloudBlendMs means "one playback step"; shave a little off it so a
+    // morph settles before the next sample retargets it instead of being kept in
+    // flight forever.
+    const int32 StepMs = (bEnableTimeStepAnimation && TimeStepPlaybackFPS > 0.0f)
+        ? FMath::RoundToInt(1000.0f / TimeStepPlaybackFPS)
+        : 0;
+    const int32 WindowMs = CloudBlendMs > 0
+        ? CloudBlendMs
+        : FMath::RoundToInt(static_cast<float>(StepMs) * 0.9f);
+    return FMath::Clamp(WindowMs, 8, 4000);
+}
+
+void AJUSYNCFileSpawnerActor::ApplyPlaybackMorphWindow(int32 WindowMs, bool bAllowCloudMorph)
+{
+    if (WindowMs == PlaybackMorphWindowMs && bAllowCloudMorph == bPlaybackCloudMorphApplied)
+    {
+        return;
+    }
+    PlaybackMorphWindowMs = WindowMs;
+    bPlaybackCloudMorphApplied = bAllowCloudMorph;
+
+    // Negative window = instant. The cloud morph is opt-in
+    // (jusync.Morph.PlaybackCloudMorph): it dirties every octree node and freezes
+    // 2M points for seconds per sample, so the default swaps the cloud directly.
+    auto SetMorphCVar = [](const TCHAR* Name, int32 Value)
+    {
+        if (IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(Name))
+        {
+            CVar->Set(Value, ECVF_SetByCode);
+        }
+    };
+    const int32 CloudWindowMs = (WindowMs <= 0) ? 0 : WindowMs;
+    SetMorphCVar(TEXT("jusync.Morph.CloudBlendMs"), bAllowCloudMorph ? CloudWindowMs : 0);
+    SetMorphCVar(TEXT("jusync.Morph.MeshBlendMs"),
+        (WindowMs < 0) ? 0 : (WindowMs > 0 ? WindowMs : MeshBlendMs));
+}
+
+void AJUSYNCFileSpawnerActor::ProcessPendingSampleMeshes()
+{
+    JUSYNC_STALL_SCOPE("PendingSampleMeshes");
+    if (PendingSampleMeshes.Num() == 0)
+    {
+        return;
+    }
+
+    const int32 Budget = FMath::Clamp(
+        CVarJusyncPlaybackMeshAppliesPerTick.GetValueOnGameThread(), 1, 8);
+    int32 AppliedCount = 0;
+
+    while (PendingSampleMeshes.Num() > 0 && AppliedCount < Budget)
+    {
+        FPendingSampleMeshEntry Entry = MoveTemp(PendingSampleMeshes[0]);
+        PendingSampleMeshes.RemoveAt(0);
+
+        if (!Entry.Mesh || !Entry.Mesh->IsValid())
+        {
+            continue;
+        }
+
+        TArray<AActor*> ReplacementActors;
+        SpawnOrUpdateMesh(Entry.Mesh, Entry.Filename, true, ReplacementActors,
+            nullptr, nullptr, true, Entry.Rank, true);
+
+        for (AActor* Applied : ReplacementActors)
+        {
+            if (Applied)
+            {
+                PendingSampleKeptActors.Add(Applied);
+            }
+        }
+        if (!Entry.LogicalKey.IsEmpty())
+        {
+            if (AActor* Applied = FileToActorMap.FindRef(Entry.LogicalKey))
+            {
+                PendingSampleKeptActors.Add(Applied);
+            }
+        }
+
+        ++AppliedCount;
+    }
+
+    // Once the whole sample is on screen, hide anything that is not part of it.
+    if (PendingSampleMeshes.Num() == 0)
+    {
+        HideUnselectedPlaybackActors(PendingSampleKeptActors);
+        DeduplicateLogicalActors();
+        PendingSampleKeptActors.Reset();
+    }
+}
+
+void AJUSYNCFileSpawnerActor::RetryPendingPathlineSample()
+{
+	if (PendingPathlineSampleId == TNumericLimits<uint64>::Max())
+	{
+		return;
+	}
+	if (PushPathlinesForSample(PendingPathlineSampleId))
+	{
+		PendingPathlineSampleId = TNumericLimits<uint64>::Max();
+	}
 }
 
 void AJUSYNCFileSpawnerActor::ApplyCachedSample(float NormalizedPosition)
@@ -3540,13 +3993,44 @@ void AJUSYNCFileSpawnerActor::ApplyCachedSample(float NormalizedPosition)
         ? 0
         : FMath::Clamp(FMath::RoundToInt(Position * static_cast<float>(Timeline.Num() - 1)), 0, Timeline.Num() - 1);
     const uint64 SelectedSampleId = Timeline[TimelineIndex];
+
+    // Clouds read the morph cvars when their queue is processed, which happens
+    // after this call returns; saving and restoring the window around the loop
+    // below would leave them on the live "auto" value. Keep it applied for as
+    // long as playback lasts instead.
+    const bool bScrub = bSamplePlaybackActive && bPlaybackScrubbing;
+    // Cloud morph off by default: it freezes 2M points for seconds per sample.
+    const bool bCloudMorph = !bScrub
+        && CVarJusyncPlaybackCloudMorph.GetValueOnGameThread() > 0;
+    const int32 MorphWindowMs = bScrub ? -1 : ResolvePlaybackMorphMs();
+    ApplyPlaybackMorphWindow(bSamplePlaybackActive ? MorphWindowMs : 0,
+        bSamplePlaybackActive && bCloudMorph);
+
+    // The scrub slider fires a change event for every mouse move, and each one
+    // used to re-enqueue the cloud, restart a morph and kick a fresh async build
+    // even when the cursor was still parked inside the sample already on screen.
+    // That rebuild storm (about 20 per second while dragging) is what made the
+    // timeline feel like it was stuttering instead of gliding.
+    if (bSamplePlaybackActive && bPlaybackSampleApplied
+        && SelectedSampleId == PlaybackAnchorSampleId
+        && TimelineIndex == PlaybackSampleIndex)
+    {
+        return;
+    }
+
     if (PathlineManager)
     {
-        const IConsoleVariable* CloudBlend = IConsoleManager::Get().FindConsoleVariable(
-            TEXT("jusync.Morph.CloudBlendMs"));
-        const int32 PlaybackBlendMs = CloudBlend ? CloudBlend->GetInt() : 0;
-        PathlineManager->SetDisplayTipBlendSeconds(
-            (bSamplePlaybackActive && PlaybackBlendMs > 0) ? PlaybackBlendMs / 1000.0f : 0.0f);
+        // Scrubbing used to snap the trail head straight onto the new sample. A
+        // short blend moves only the newest nodes, so it is cheap enough to keep
+        // running while the bar is dragged and it makes the head follow the path
+        // instead of teleporting.
+        constexpr float ScrubTipBlendSeconds = 0.075f;
+        const float TipBlendSeconds = !bSamplePlaybackActive
+            ? 0.0f
+            : (MorphWindowMs > 0
+                ? static_cast<float>(MorphWindowMs) / 1000.0f
+                : ScrubTipBlendSeconds);
+        PathlineManager->SetDisplayTipBlendSeconds(TipBlendSeconds);
         PathlineManager->SetDisplaySampleId(SelectedSampleId);
     }
 
@@ -3555,15 +4039,11 @@ void AJUSYNCFileSpawnerActor::ApplyCachedSample(float NormalizedPosition)
 
     bApplyingCachedSample = true;
 
-    IConsoleVariable* MeshBlendCVar = IConsoleManager::Get().FindConsoleVariable(
-        TEXT("jusync.Morph.MeshBlendMs"));
-    const int32 SavedMeshBlendMs = MeshBlendCVar ? MeshBlendCVar->GetInt() : 0;
-    if (MeshBlendCVar)
-    {
-        MeshBlendCVar->Set(200, ECVF_SetByCode);
-    }
-
     TSet<AActor*> AppliedActors;
+
+    // A new seek supersedes any meshes still waiting from the previous one.
+    PendingSampleMeshes.Reset();
+    PendingSampleKeptActors.Reset();
 
     for (TPair<FString, TArray<FJUSYNCSampleCacheEntry>>& Pair : SampleCache)
     {
@@ -3630,22 +4110,22 @@ void AJUSYNCFileSpawnerActor::ApplyCachedSample(float NormalizedPosition)
                 }
             }
 
-            TArray<AActor*> ReplacementActors;
-            FJUSYNCCompactMeshRef Mesh = Chosen->Mesh;
-            SpawnOrUpdateMesh(Mesh, ActorFilename, true, ReplacementActors, nullptr, nullptr, true, Chosen->Rank, true);
+            // One mesh per tick: four stream updates in one frame freeze it.
+            FPendingSampleMeshEntry Pending;
+            Pending.Mesh = Chosen->Mesh;
+            Pending.Filename = ActorFilename;
+            Pending.LogicalKey = LogicalKey;
+            Pending.Rank = Chosen->Rank;
+            PendingSampleMeshes.Add(MoveTemp(Pending));
 
-            for (AActor* Applied : ReplacementActors)
-            {
-                if (Applied)
-                {
-                    AppliedActors.Add(Applied);
-                }
-            }
             if (!LogicalKey.IsEmpty())
             {
-                if (AActor* Applied = FileToActorMap.FindRef(LogicalKey))
+                if (AActor* Existing = FileToActorMap.FindRef(LogicalKey))
                 {
-                    AppliedActors.Add(Applied);
+                    if (Existing->IsValidLowLevel())
+                    {
+                        AppliedActors.Add(Existing);
+                    }
                 }
             }
         }
@@ -3688,18 +4168,30 @@ void AJUSYNCFileSpawnerActor::ApplyCachedSample(float NormalizedPosition)
         }
     }
 
-    HideUnselectedPlaybackActors(AppliedActors);
-
+    PendingSampleKeptActors = AppliedActors;
+    HideUnselectedPlaybackActors(PendingSampleKeptActors);
+    // Tick drains the queue; draining here too applies two meshes in one frame.
     DeduplicateLogicalActors();
 
-    if (MeshBlendCVar)
+    // Bake the trail from the sample the cloud just applied, in this same frame.
+    // Relying on the worker rebuild left the head one frame behind the points,
+    // which is what read as the points sliding off the pathline.
+    if (bSamplePlaybackActive)
     {
-        MeshBlendCVar->Set(SavedMeshBlendMs, ECVF_SetByCode);
+        if (!PushPathlinesForSample(SelectedSampleId))
+        {
+            PendingPathlineSampleId = SelectedSampleId;
+        }
+        else
+        {
+            PendingPathlineSampleId = TNumericLimits<uint64>::Max();
+        }
     }
 
     bApplyingCachedSample = false;
     PlaybackAnchorSampleId = SelectedSampleId;
     PlaybackSampleIndex = TimelineIndex;
+    bPlaybackSampleApplied = true;
     CachedSampleCount = Timeline.Num();
 }
 
@@ -3737,7 +4229,11 @@ void AJUSYNCFileSpawnerActor::HideUnselectedPlaybackActors(const TSet<AActor*>& 
 
 void AJUSYNCFileSpawnerActor::SetPlaybackPosition(float NewPosition)
 {
-    PlaybackPosition = FMath::Clamp(NewPosition, 0.0f, 1.0f);
+    const float Clamped = FMath::Clamp(NewPosition, 0.0f, 1.0f);
+    // QSlider-style UIs land a hair short of the end (0.9989 in this level), which
+    // used to leave the spawner in scrub mode forever: live samples kept arriving
+    // but were only buffered, never applied. Treat the last 0.2% as "follow live".
+    PlaybackPosition = (Clamped >= 0.998f) ? 1.0f : Clamped;
 
     if (!bInitialSpawnDone)
     {
@@ -3761,13 +4257,24 @@ void AJUSYNCFileSpawnerActor::SetPlaybackPosition(float NewPosition)
             PCSpawner->SetPlaybackMode(false);
         }
 
+        // Live samples take over the actors from here, so the next seek has to
+        // apply again even if it lands on the sample that was last scrubbed to.
+        bPlaybackSampleApplied = false;
+        // Drop any meshes still waiting from the last seek: live updates are
+        // about to own these actors.
+        PendingSampleMeshes.Reset();
+        PendingSampleKeptActors.Reset();
+        PendingPathlineSampleId = TNumericLimits<uint64>::Max();
         FlushPendingLiveSamples();
     }
     else
     {
         if (PCSpawner)
         {
-            PCSpawner->EnterPlaybackMode();
+            if (!PCSpawner->IsPlaybackMode())
+            {
+                PCSpawner->EnterPlaybackMode();
+            }
         }
 
         DeferredSpawns.Empty();
@@ -3779,6 +4286,18 @@ void AJUSYNCFileSpawnerActor::SetPlaybackPosition(float NewPosition)
         }
     }
 
+    if (bPlaybackScrubbing && bSamplePlaybackActive)
+    {
+        const double NowSeconds = FPlatformTime::Seconds();
+        if (NowSeconds - LastScrubApplySeconds < 0.045)
+        {
+            PendingScrubPosition = PlaybackPosition;
+            return;
+        }
+        LastScrubApplySeconds = NowSeconds;
+        PendingScrubPosition = -1.0f;
+    }
+
     ApplyCachedSample(PlaybackPosition);
     if (!bSamplePlaybackActive)
     {
@@ -3788,6 +4307,37 @@ void AJUSYNCFileSpawnerActor::SetPlaybackPosition(float NewPosition)
         }
         PlaybackSampleIndex = FMath::Max(0, CachedSampleCount - 1);
     }
+}
+
+void AJUSYNCFileSpawnerActor::SetPlaybackScrubbing(bool bScrubbing)
+{
+    bPlaybackScrubbing = bScrubbing;
+    if (!bScrubbing)
+    {
+        // The thumb was released: land on the newest requested sample right away
+        // instead of waiting for the next coalescing window.
+        LastScrubApplySeconds = 0.0;
+        ApplyPendingScrubPosition();
+    }
+}
+
+void AJUSYNCFileSpawnerActor::ApplyPendingScrubPosition()
+{
+    JUSYNC_STALL_SCOPE("ApplyScrub");
+    if (PendingScrubPosition < 0.0f || !bInitialSpawnDone)
+    {
+        return;
+    }
+
+    if (bPlaybackScrubbing
+        && FPlatformTime::Seconds() - LastScrubApplySeconds < 0.045)
+    {
+        return;
+    }
+
+    const float Pending = PendingScrubPosition;
+    PendingScrubPosition = -1.0f;
+    SetPlaybackPosition(Pending);
 }
 
 void AJUSYNCFileSpawnerActor::PlaybackPreviousSample()
@@ -3899,7 +4449,7 @@ void AJUSYNCFileSpawnerActor::ApplyPointCloudSettingsToSpawner(FJUSYNCPointCloud
         PointCloudNormalsNoiseTolerance,
         PointCloudNormalsCooldownSeconds);
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     switch (PointShape)
     {
         case EJUSYNCPointShape::Square:
@@ -3941,8 +4491,68 @@ void AJUSYNCFileSpawnerActor::ApplyPointCloudSettingsToSpawner(FJUSYNCPointCloud
 #endif
 }
 
+void AJUSYNCFileSpawnerActor::BeginMeshSpawnReveal(AActor* Actor)
+{
+    if (!Actor || ElementSpawnRevealSeconds <= 0.0f)
+    {
+        return;
+    }
+
+    FMeshSpawnReveal Reveal;
+    Reveal.Actor = Actor;
+    Reveal.TargetScale = Actor->GetActorScale3D();
+    Reveal.WrittenScale = Reveal.TargetScale;
+    Reveal.StartSeconds = FPlatformTime::Seconds();
+    MeshSpawnReveals.Add(Reveal);
+}
+
+void AJUSYNCFileSpawnerActor::TickMeshSpawnReveals()
+{
+    JUSYNC_STALL_SCOPE("MeshReveals");
+    if (MeshSpawnReveals.Num() == 0)
+    {
+        return;
+    }
+
+    const double NowSeconds = FPlatformTime::Seconds();
+    const float Duration = FMath::Max(ElementSpawnRevealSeconds, 0.001f);
+    const float StartScale = FMath::Clamp(ElementSpawnRevealScale, 0.005f, 1.0f);
+
+    for (int32 Index = MeshSpawnReveals.Num() - 1; Index >= 0; --Index)
+    {
+        FMeshSpawnReveal& Reveal = MeshSpawnReveals[Index];
+        AActor* Actor = Reveal.Actor.Get();
+        if (!Actor || !Actor->IsValidLowLevel())
+        {
+            MeshSpawnReveals.RemoveAtSwap(Index);
+            continue;
+        }
+
+        if (Reveal.bHasWritten && !Actor->GetActorScale3D().Equals(Reveal.WrittenScale, 1e-3))
+        {
+            MeshSpawnReveals.RemoveAtSwap(Index);
+            continue;
+        }
+
+        const float Alpha = FMath::Clamp(
+            static_cast<float>(NowSeconds - Reveal.StartSeconds) / Duration, 0.0f, 1.0f);
+        if (Alpha >= 1.0f)
+        {
+            Actor->SetActorScale3D(Reveal.TargetScale);
+            MeshSpawnReveals.RemoveAtSwap(Index);
+            continue;
+        }
+
+        const float Eased = 1.0f - FMath::Pow(1.0f - Alpha, 3.0f);
+        Reveal.WrittenScale = Reveal.TargetScale * FMath::Lerp(StartScale, 1.0f, Eased);
+        Reveal.bHasWritten = true;
+        Actor->SetActorScale3D(Reveal.WrittenScale);
+    }
+}
+
 void AJUSYNCFileSpawnerActor::FlushHiddenMeshUpdates()
 {
+    JUSYNC_STALL_SCOPE("FlushHiddenMeshes");
     if (HiddenPendingMeshUpdates.Num() == 0)
     {
         return;
@@ -4213,6 +4823,8 @@ AActor* AJUSYNCFileSpawnerActor::SpawnOrUpdateMesh(FJUSYNCCompactMeshRef& Mesh, 
             Actor->SetActorScale3D(bUseUniformScaling ? FVector(SpawnScale.X) : FVector(SpawnScale));
         }
 
+        BeginMeshSpawnReveal(Actor);
+
         OnFileComplete.Broadcast(Filename, Actor);
         NextSpawnIndex++;
 
@@ -4245,6 +4857,7 @@ AActor* AJUSYNCFileSpawnerActor::SpawnOrUpdateMesh(FJUSYNCCompactMeshRef& Mesh, 
 
 void AJUSYNCFileSpawnerActor::DestroyUnreplacedMeshActors(const FString& Filename, const TArray<AActor*>& OldMeshActors, const TArray<AActor*>& ReplacementActors)
 {
+    JUSYNC_STALL_SCOPE("DestroyMeshes");
     TSet<AActor*> ReplacementSet;
     ReplacementSet.Reserve(ReplacementActors.Num());
     for (AActor* Actor : ReplacementActors)
@@ -4291,6 +4904,7 @@ void AJUSYNCFileSpawnerActor::DestroyUnreplacedMeshActors(const FString& Filenam
 
 void AJUSYNCFileSpawnerActor::DestroyUnreplacedPCActors(const FString& Filename, const TArray<AActor*>& OldPCActors, const TSet<FString>& NewPCKeys)
 {
+    JUSYNC_STALL_SCOPE("DestroyPCActors");
     if (OldPCActors.Num() == 0)
     {
         return;
@@ -4397,6 +5011,7 @@ void AJUSYNCFileSpawnerActor::DestroyUnreplacedPCActors(const FString& Filename,
 
 void AJUSYNCFileSpawnerActor::DeduplicateLogicalActors()
 {
+    JUSYNC_STALL_SCOPE("DedupActors");
     TMap<FString, AActor*> KeptByLogical;
     TSet<AActor*> DestroySet;
 
@@ -4489,13 +5104,10 @@ void AJUSYNCFileSpawnerActor::DownloadGradientPng(UJUSYNCSubsystem* Subsystem)
     {
         if (GradientPngRankMap.Num() > 0)
         {
-            for (auto It = GradientPngRankMap.CreateConstIterator(); It; ++It)
-            {
-                PngPath = It.Key();
-                PngRank = It.Value().Rank;
-                PngSize = It.Value().Size;
-                break;
-            }
+            const auto& FirstPng = *GradientPngRankMap.CreateConstIterator();
+            PngPath = FirstPng.Key;
+            PngRank = FirstPng.Value.Rank;
+            PngSize = FirstPng.Value.Size;
         }
     }
     else
@@ -4523,11 +5135,11 @@ void AJUSYNCFileSpawnerActor::DownloadGradientPng(UJUSYNCSubsystem* Subsystem)
     TWeakObjectPtr<AJUSYNCFileSpawnerActor> WeakThis = this;
     FString PngCopy = PngPath;
 
-    AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [WeakSub, WeakThis, PngCopy, PngRank, PngSize]()
+    AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [WeakSub, WeakThis, PngCopy, PngRank]()
     {
         if (!WeakSub.IsValid() || !WeakThis.IsValid()) return;
 
-        TArray<uint8> PngData;
+        FJUSYNCFileView PngView;
         bool bOk = false;
 
         for (int32 Retry = 0; Retry < 3; ++Retry)
@@ -4537,17 +5149,17 @@ void AJUSYNCFileSpawnerActor::DownloadGradientPng(UJUSYNCSubsystem* Subsystem)
                 UE_LOG(LogTemp, Log, TEXT("JUSYNC Spawner: retrying gradient PNG download (attempt %d/3)"), Retry + 1);
                 FPlatformProcess::Sleep(1.0f * Retry);
             }
-            bOk = WeakSub->RequestFileSized(PngCopy, PngRank, 15000, PngData, static_cast<uint64>(FMath::Max<int64>(0, PngSize)));
-            if (bOk && PngData.Num() > 0) break;
-            PngData.Empty();
+            bOk = WeakSub->RequestFileView(PngCopy, PngRank, 15000, PngView);
+            if (bOk && PngView.IsValid()) break;
+            PngView.Reset();
         }
 
         TArray<FColor> LUT;
-        if (bOk && PngData.Num() > 0)
+        if (bOk && PngView.IsValid())
         {
             IImageWrapperModule& ImgMod = FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
             TSharedPtr<IImageWrapper> Img = ImgMod.CreateImageWrapper(EImageFormat::PNG);
-            if (Img.IsValid() && Img->SetCompressed(PngData.GetData(), PngData.Num()))
+            if (Img.IsValid() && Img->SetCompressed(PngView.GetData(), PngView.Num()))
             {
                 TArray64<uint8> RawData;
                 if (Img->GetRaw(ERGBFormat::BGRA, 8, RawData))
@@ -4748,17 +5360,16 @@ void AJUSYNCFileSpawnerActor::LoadMeshTextureAsync(UJUSYNCSubsystem* Subsystem)
         FJUSYNCDecodedPngPayload Decoded;
 
         IImageWrapperModule& ImgMod = FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName("ImageWrapper"));
-        TArray<uint8> PngData;
         for (const FJUSYNCTextureCandidate& Candidate : Candidates)
         {
-            PngData.Reset();
-            if (!S->RequestFileSized(Candidate.Filename, Candidate.Rank, 60000, PngData, static_cast<uint64>(FMath::Max<int64>(0, Candidate.Size))) || PngData.Num() == 0)
+            FJUSYNCFileView PngView;
+            if (!S->RequestFileView(Candidate.Filename, Candidate.Rank, 60000, PngView) || !PngView.IsValid())
             {
                 continue;
             }
 
             TSharedPtr<IImageWrapper> Img = ImgMod.CreateImageWrapper(EImageFormat::PNG);
-            if (!Img.IsValid() || !Img->SetCompressed(PngData.GetData(), PngData.Num()))
+            if (!Img.IsValid() || !Img->SetCompressed(PngView.GetData(), PngView.Num()))
             {
                 continue;
             }
@@ -4795,7 +5406,7 @@ void AJUSYNCFileSpawnerActor::LoadMeshTextureAsync(UJUSYNCSubsystem* Subsystem)
                 if (Decoded.Filename.IsEmpty() || Decoded.Pixels.Num() == 0)
                 {
                     T->bMeshTextureLoading.store(false);
-                    UE_LOG(LogTemp, Log, TEXT("[Spawner] No full-texture PNG found (only gradients / none) â€” meshes keep spawn material"));
+                    UE_LOG(LogTemp, Log, TEXT("[Spawner] No full-texture PNG found (only gradients / none) — meshes keep spawn material"));
                     return;
                 }
 
@@ -5209,6 +5820,7 @@ void AJUSYNCFileSpawnerActor::RecolorGradientPendingMeshes()
 
 void AJUSYNCFileSpawnerActor::CheckAllDownloadsComplete()
 {
+    JUSYNC_STALL_SCOPE("CheckDownloads");
     if (bInCheckAllDownloads)
     {
         return;
@@ -5337,6 +5949,7 @@ void AJUSYNCFileSpawnerActor::CheckAllDownloadsComplete()
 
 void AJUSYNCFileSpawnerActor::RetryFailedDownloads()
 {
+    JUSYNC_STALL_SCOPE("RetryFailed");
     int32 TotalFailed = FailedFileIndices.Num() + ParseFailedIndices.Num();
     if (TotalFailed == 0)
     {
@@ -5727,7 +6340,7 @@ void AJUSYNCFileSpawnerActor::OnBrokerNotification(const FJUSYNCNotification& No
             bInitialKickInFlight = true;
             GetWorldTimerManager().ClearTimer(InitialFileListRetryTimerHandle);
             InitialFileListRetryCount = 0;
-            UE_LOG(LogTemp, Display, TEXT("[V2HANDLER] Broker signaled scene ready (%s for '%s') â€” fetching file list now"),
+            UE_LOG(LogTemp, Display, TEXT("[V2HANDLER] Broker signaled scene ready (%s for '%s') — fetching file list now"),
                    ANSI_TO_TCHAR(TypeStr), *Notification.Filename);
             RequestFileList();
         }
@@ -5736,7 +6349,7 @@ void AJUSYNCFileSpawnerActor::OnBrokerNotification(const FJUSYNCNotification& No
 
     if (!bEnableLiveUpdates)
     {
-        UE_LOG(LogTemp, Warning, TEXT("[SIGNAL] DROPPED â€” 'Enable Live Updates' is FALSE in spawner Details panel"));
+        UE_LOG(LogTemp, Warning, TEXT("[SIGNAL] DROPPED — 'Enable Live Updates' is FALSE in spawner Details panel"));
         return;
     }
 
@@ -6829,6 +7442,7 @@ void AJUSYNCFileSpawnerActor::TransferFileActorOwnership(const FString& FromFile
 
 void AJUSYNCFileSpawnerActor::SweepPendingDeletedFiles()
 {
+    JUSYNC_STALL_SCOPE("SweepDeleted");
     if (PendingDeletedFiles.Num() == 0)
     {
         return;

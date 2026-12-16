@@ -598,18 +598,18 @@ namespace JUSYNCRawGeoCurves
         return true;
     }
 
-    bool IngestAndBuild(const TArray<uint8>& Buffer, const FString& Filename,
+    bool IngestAndBuild(const uint8* Data, SIZE_T Size, const FString& Filename,
                         const anari_usd_protocol::JusyncRawGeoHeader& Hdr,
                         FJUSYNCCompactMeshRef& OutMesh)
     {
         OutMesh.Reset();
 
         FJUSYNCRawGeoCurvePayload Payload;
-        if (!ParsePayload(Buffer.GetData(), static_cast<SIZE_T>(Buffer.Num()), Hdr, Payload))
+        if (!ParsePayload(Data, Size, Hdr, Payload))
         {
             UE_LOG(LogJUSYNC, Warning,
                 TEXT("RawGeo curve payload rejected: '%s' (%d bytes, %llu curves)"),
-                UTF8_TO_TCHAR(Hdr.prim_name), Buffer.Num(), static_cast<unsigned long long>(Hdr.curve_count));
+                UTF8_TO_TCHAR(Hdr.prim_name), static_cast<int32>(Size), static_cast<unsigned long long>(Hdr.curve_count));
             return false;
         }
 

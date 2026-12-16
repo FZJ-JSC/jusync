@@ -8,7 +8,7 @@
 #include <atomic>
 #include <memory>
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
 #include "LidarPointCloud.h"
 #include "LidarPointCloudComponent.h"
 #endif
@@ -17,7 +17,7 @@ DECLARE_MULTICAST_DELEGATE_TwoParams(FOnPointCloudSpawned, const FString&, AActo
 
 struct FPointCloudReadyEntry
 {
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     TArray64<FLidarPointCloudPoint> Points;
 #endif
     FString ElementName;
@@ -83,6 +83,9 @@ public:
 
     void ReapplyTransformToAllActors();
 
+    /** Union of the local-space bounds of every live point cloud, valid only if at least one has points. */
+    FBox GetActiveCloudLocalBounds() const;
+
     void SetPointSize(float InSize) { PointSize = InSize; }
     void SetPointSizeBias(float InBias) { PointSizeBias = InBias; }
     void SetGapFillingStrength(float InStrength) { GapFillingStrength = InStrength; }
@@ -95,7 +98,7 @@ public:
         NormalsNoiseTolerance = FMath::Max(0.0f, InNoiseTolerance);
         NormalsCooldownSeconds = FMath::Max(0.0f, InCooldownSeconds);
     }
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     void SetPointShape(ELidarPointCloudSpriteShape InShape) { PointShape = InShape; }
     void SetPointOrientation(ELidarPointCloudSpriteOrientation InOrientation) { PointOrientation = InOrientation; }
     void SetPointScaling(ELidarPointCloudScalingMethod InScaling) { PointScaling = InScaling; }
@@ -118,6 +121,8 @@ public:
     bool ArePointCloudsHidden() const { return bPointCloudsHidden; }
 
     void SetPointHueFilter(bool bEnabled, float HueDeg, float ToleranceDeg);
+
+    void SetSpawnReveal(float Seconds, float StartScale);
 
     void SetGradientColorsEnabled(bool bEnabled);
     bool AreGradientColorsEnabled() const { return bGradientColorsEnabled; }
@@ -172,7 +177,18 @@ private:
     float PointHueTolerance = 30.0f;
     void ApplyPointCloudsHiddenToActors();
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+    float SpawnRevealSeconds = 0.0f;
+    float SpawnRevealStartScale = 0.15f;
+    struct FSpawnRevealState
+    {
+        double StartSeconds = 0.0;
+        bool bDone = false;
+    };
+    TMap<TWeakObjectPtr<AActor>, FSpawnRevealState> SpawnRevealStates;
+    float EvaluateSpawnReveal(AActor* Actor, double NowSeconds);
+    static bool HasRenderableCloud(AActor* Actor);
+
+#if WITH_ANARI_USD_MIDDLEWARE
     void ApplyPointHueFilterToCloud(ULidarPointCloud* Cloud);
     void InvalidateColorOriginals(ULidarPointCloud* Cloud);
     void PrunePointColorOriginals();
@@ -182,7 +198,7 @@ private:
     void PruneGradientColorOriginals();
     TMap<TWeakObjectPtr<UObject>, TArray<FColor>> GradientColorOriginals;
 #endif
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     ELidarPointCloudSpriteShape PointShape = ELidarPointCloudSpriteShape::Circle;
     ELidarPointCloudSpriteOrientation PointOrientation = ELidarPointCloudSpriteOrientation::PreferFacingCamera;
     ELidarPointCloudScalingMethod PointScaling = ELidarPointCloudScalingMethod::PerNodeAdaptive;
@@ -216,7 +232,7 @@ private:
 
     TMap<FString, TPair<uint64, uint64>> AppliedFileHashes;
 
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     struct FInFlightCloudBuild
     {
 
@@ -257,6 +273,8 @@ private:
     TMap<FString, FCloudRampChain> RampChains;
 
     TMap<FString, TArray<FVector3f>> CloudDisplayPos;
+    TMap<FString, TArray<uint64>> CloudDisplayIds;
+    TMap<FString, TArray<uint64>> CloudSlotIds;
     TMap<FString, double> CloudLastArrival;
 
     struct FCloudSmoothMorph
@@ -283,6 +301,7 @@ private:
     bool ShouldStartCloudRamp(const FString& Key, double NowSeconds) const;
     void KickRampStep(const FString& Key, FCloudRampChain& Chain);
     void AbortDeferredSwap(const FString& Key);
+    void DiscardInFlightCloud(const FString& Key);
     void TickCloudRamps(double NowSeconds);
 
     struct FPlaybackCloudReuse
@@ -322,7 +341,7 @@ private:
     AActor* AllocateActor();
     void ReleaseActor(AActor*);
     void FlushExpiredNoColorClouds();
-#ifdef WITH_ANARI_USD_MIDDLEWARE
+#if WITH_ANARI_USD_MIDDLEWARE
     ULidarPointCloud* GetOrCreateCloudForComponent(ULidarPointCloudComponent* Comp);
     void ApplyVisualSettings(ULidarPointCloudComponent* Comp);
     void ApplyVisualSettingsToActor(AActor* Actor);

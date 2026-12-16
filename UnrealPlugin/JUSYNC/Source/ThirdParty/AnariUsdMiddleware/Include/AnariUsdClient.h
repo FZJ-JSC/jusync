@@ -45,6 +45,14 @@ public:
                                                   size_t chunkSize,
                                                   uint64_t offset,
                                                   uint64_t totalSize)>;
+    // Chunk callback that also receives the transport buffer owning the chunk,
+    // so a consumer can expose the payload in place instead of copying it.
+    using FileViewChunkCallback = std::function<void(std::shared_ptr<const void> owner,
+                                                      const std::string& filename,
+                                                      const uint8_t* chunk,
+                                                      size_t chunkSize,
+                                                      uint64_t offset,
+                                                      uint64_t totalSize)>;
     using FileCompleteCallback = std::function<void(const std::string& filename,
                                                     uint64_t totalSize)>;
     using FileListCallback = std::function<void(const std::vector<std::string>& files)>;
@@ -133,7 +141,11 @@ public:
     AnariUsdClient(AnariUsdClient&&) = default;
     AnariUsdClient& operator=(AnariUsdClient&&) = default;
 
-    bool connect(const char* brokerEndpoint, int timeoutMs = 5000);
+    // nullptr credentials fall back to JUSYNC_USERNAME / JUSYNC_PASSWORD /
+    // JUSYNC_SESSION_ID env vars; an empty session id is auto-generated per run.
+    bool connect(const char* brokerEndpoint, int timeoutMs = 5000,
+                 const char* username = nullptr, const char* password = nullptr,
+                 const char* sessionId = nullptr);
     void disconnect(int gracefulTimeoutMs = 1000);
     bool isConnected() const;
     ConnectionStatus getConnectionStatus() const;
@@ -147,6 +159,13 @@ public:
                      ErrorCallback errorCallback = nullptr,
                      int timeoutMs = 30000,
                      const std::atomic<bool>* abortFlag = nullptr);
+
+    bool requestFileView(const std::string& filename, int32_t targetRank,
+                         FileViewChunkCallback chunkCallback,
+                         FileCompleteCallback completeCallback,
+                         ErrorCallback errorCallback = nullptr,
+                         int timeoutMs = 30000,
+                         const std::atomic<bool>* abortFlag = nullptr);
 
     void abandonRequestFrames(uint32_t requestId);
     void wakeResponseWaiters();
@@ -214,21 +233,19 @@ private:
     bool validateEndpoint(const std::string& endpoint) const;
     void cleanup();
 
+    // AUTH_INIT -> CHALLENGE -> RESPONSE -> RESULT exchange, run before the
+    // dispatcher starts so it owns the socket exclusively.
+    bool performAuthHandshake(int timeoutMs);
+
     bool sendRequest(const void* data, size_t size, uint32_t requestId);
 
-    bool handleFileChunkResponse(const ZmqFileChunk& chunk,
-                                  const std::vector<uint8_t>& chunkData,
-                                  FileChunkCallback chunkCallback);
-    bool handleFileCompleteResponse(const ZmqFileComplete& complete,
-                                     FileCompleteCallback completeCallback);
-    bool handleFileListResponse(const ZmqFileListResponse& list,
-                                 const std::vector<uint8_t>& data,
-                                 FileListCallback callback);
-    bool handleFileListWithSizesResponse(const ZmqFileListResponse& list,
-                                           const std::vector<uint8_t>& data,
-                                           FileListWithSizesCallback callback);
-    bool handleErrorResponse(const ZmqErrorResponse& error,
-                             ErrorCallback errorCallback);
+    // Shared request/response loop for requestFile and requestFileView.
+    bool requestFileImpl(const std::string& filename, int32_t targetRank,
+                         const FileViewChunkCallback& chunkCallback,
+                         FileCompleteCallback completeCallback,
+                         ErrorCallback errorCallback,
+                         int timeoutMs,
+                         const std::atomic<bool>* abortFlag);
 
     uint32_t generateRequestId();
 
@@ -244,6 +261,11 @@ private:
     std::atomic<ConnectionStatus> connectionStatus{ConnectionStatus::Disconnected};
     std::atomic<bool> shutdownRequested{false};
     std::string brokerEndpoint;
+
+    // Retained for heartbeat auto-reconnect.
+    std::string authUsername_;
+    std::string authPassword_;
+    std::string sessionId_;
 
     std::string clientRoutingId;
 
