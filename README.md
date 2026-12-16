@@ -164,7 +164,6 @@ jusync/
 │   ├── data/
 │   │   └── usd_samples/
 │   └── scripts/
-├── tools/
 ├── external/                 Git submodules and bundled dependencies
 ├── UnrealPlugin/
 │   └── JUSYNC/               Plugin metadata / sync helper location

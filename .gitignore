@@ -88,3 +88,13 @@ docs/
 # examples/paraview-pathlines/make_particle_example.py; the 6.0.7 image bakes
 # it in at build time, so it never needs to be committed)
 examples/paraview-pathlines/particles/
+
+# Local helper tools, not part of the library or Docker build
+tools/
+
+# Build outputs and prebuilt Windows binaries (rebuild from source or fetch
+# from GitHub Releases)
+*.dll
+*.lib
+*.exp
+*.pdb
